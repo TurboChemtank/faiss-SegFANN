@@ -1,92 +1,74 @@
-# Faiss
+# Faiss-SegFANN
 
-Faiss is a library for efficient similarity search and clustering of dense vectors. It contains algorithms that search in sets of vectors of any size, up to ones that possibly do not fit in RAM. It also contains supporting code for evaluation and parameter tuning. Faiss is written in C++ with complete wrappers for Python/numpy. Some of the most useful algorithms are implemented on the GPU. It is developed primarily at Meta's [Fundamental AI Research](https://ai.facebook.com/) group.
+Faiss-SegFANN adds label-segmented HNSW to the Faiss C++ CPU library. It targets filtered approximate nearest-neighbor search over float32 vectors with squared L2 or inner-product scoring. The starting point is [Faiss upstream commit `ee640ee`](https://github.com/facebookresearch/faiss/commit/ee640eefc8a46e241d0d374c23ff5e4d90ce6ce7).
 
-## News
+`IndexHNSWSegmentedFlat` stores vectors once in a shared flat store. Each label has its own HNSW graph with dense local IDs mapped to global vector IDs. A point shares its sampled level across all its labels, and adjacency is segmented at every level. The default per-label outgoing capacity is `2M` at level 0 and `M` at upper levels.
 
-See [CHANGELOG.md](CHANGELOG.md) for detailed information about latest features.
+| Filter mode | Graph search | Result eligibility |
+| --- | --- | --- |
+| `Any` (OR) | Search each requested label graph and merge their results | Contains at least one requested label, with global IDs deduplicated |
+| `All` (AND) | Search the smallest requested label graph | Contains every requested label |
+| `Equal` | Search the smallest requested label graph | Has exactly the requested label set |
 
-## Introduction
+`efSearch` applies to each searched label graph. Filtered queries can also use a Faiss `IDSelector` over global IDs. A call without segmented search parameters uses exact flat search. The segmented index is available through the C++ CPU API.
 
-Faiss contains several methods for similarity search. It assumes that the instances are represented as vectors and are identified by an integer, and that the vectors can be compared with L2 (Euclidean) distances or dot products. Vectors that are similar to a query vector are those that have the lowest L2 distance or the highest dot product with the query vector. It also supports cosine similarity, since this is a dot product on normalized vectors.
+## Build
 
-Some of the methods, like those based on binary vectors and compact quantization codes, solely use a compressed representation of the vectors and do not require to keep the original vectors. This generally comes at the cost of a less precise search but these methods can scale to billions of vectors in main memory on a single server. Other methods, like HNSW and NSG add an indexing structure on top of the raw vectors to make searching more efficient.
+Use a C++20 compiler, CMake 3.24 or newer, OpenMP, and BLAS and LAPACK libraries. See the [upstream installation guide](INSTALL.md) for platform-specific dependencies.
 
-The GPU implementation can accept input from either CPU or GPU memory. On a server with GPUs, the GPU indexes can be used a drop-in replacement for the CPU indexes (e.g., replace `IndexFlatL2` with `GpuIndexFlatL2`) and copies to/from GPU memory are handled automatically. Results will be faster however if both input and output remain resident on the GPU. Both single and multi-GPU usage is supported.
-
-## Installing
-
-Faiss comes with precompiled libraries for Anaconda in Python, see [faiss-cpu](https://anaconda.org/pytorch/faiss-cpu), [faiss-gpu](https://anaconda.org/pytorch/faiss-gpu) and [faiss-gpu-cuvs](https://anaconda.org/pytorch/faiss-gpu-cuvs). The library is mostly implemented in C++, the only dependency is a [BLAS](https://en.wikipedia.org/wiki/Basic_Linear_Algebra_Subprograms) implementation. Optional GPU support is provided via CUDA or AMD ROCm, and the Python interface is also optional. The backend GPU implementations of NVIDIA [cuVS](https://github.com/rapidsai/cuvs) can also be enabled optionally. It compiles with cmake. See [INSTALL.md](INSTALL.md) for details.
-
-## How Faiss works
-
-Faiss is built around an index type that stores a set of vectors, and provides a function to search in them with L2 and/or dot product vector comparison. Some index types are simple baselines, such as exact search. Most of the available indexing structures correspond to various trade-offs with respect to
-
-- search time
-- search quality
-- memory used per index vector
-- training time
-- adding time
-- need for external data for unsupervised training
-
-The optional GPU implementation provides what is likely (as of March 2017) the fastest exact and approximate (compressed-domain) nearest neighbor search implementation for high-dimensional vectors, fastest Lloyd's k-means, and fastest small k-selection algorithm known. [The implementation is detailed here](https://arxiv.org/abs/1702.08734).
-
-## Full documentation of Faiss
-
-The following are entry points for documentation:
-
-- the full documentation can be found on the [wiki page](https://github.com/facebookresearch/faiss/wiki), including a [tutorial](https://github.com/facebookresearch/faiss/wiki/Getting-started), a [FAQ](https://github.com/facebookresearch/faiss/wiki/FAQ) and a [troubleshooting section](https://github.com/facebookresearch/faiss/wiki/Troubleshooting)
-- the [doxygen documentation](https://faiss.ai/) gives per-class information extracted from code comments
-- to reproduce results from our research papers, [Polysemous codes](https://arxiv.org/abs/1609.01882) and [Billion-scale similarity search with GPUs](https://arxiv.org/abs/1702.08734), refer to the [benchmarks README](benchs/README.md). For [
-Link and code: Fast indexing with graphs and compact regression codes](https://arxiv.org/abs/1804.09996), see the [link_and_code README](benchs/link_and_code)
-
-## Authors
-
-The main authors of Faiss are:
-- [Hervé Jégou](https://github.com/jegou) initiated the Faiss project and wrote its first implementation
-- [Matthijs Douze](https://github.com/mdouze) implemented most of the CPU Faiss
-- [Jeff Johnson](https://github.com/wickedfoo) implemented all of the GPU Faiss
-- [Lucas Hosseini](https://github.com/beauby) implemented the binary indexes and the build system
-- [Chengqi Deng](https://github.com/KinglittleQ) implemented NSG, NNdescent and much of the additive quantization code.
-- [Alexandr Guzhva](https://github.com/alexanderguzhva) many optimizations: SIMD, memory allocation and layout, fast decoding kernels for vector codecs, etc.
-- [Gergely Szilvasy](https://github.com/algoriddle) build system, benchmarking framework.
-
-## Reference
-
-References to cite when you use Faiss in a research paper:
+```sh
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFAISS_ENABLE_GPU=OFF -DFAISS_ENABLE_PYTHON=OFF \
+  -DFAISS_ENABLE_MKL=OFF -DFAISS_ENABLE_EXTRAS=OFF \
+  -DBUILD_TESTING=OFF
+cmake --build build --target faiss -j 8
 ```
-@article{douze2024faiss,
-      title={The Faiss library},
-      author={Matthijs Douze and Alexandr Guzhva and Chengqi Deng and Jeff Johnson and Gergely Szilvasy and Pierre-Emmanuel Mazaré and Maria Lomeli and Lucas Hosseini and Hervé Jégou},
-      year={2024},
-      eprint={2401.08281},
-      archivePrefix={arXiv},
-      primaryClass={cs.LG}
-}
-```
-For the GPU version of Faiss, please cite:
-```
-@article{johnson2019billion,
-  title={Billion-scale similarity search with {GPUs}},
-  author={Johnson, Jeff and Douze, Matthijs and J{\'e}gou, Herv{\'e}},
-  journal={IEEE Transactions on Big Data},
-  volume={7},
-  number={3},
-  pages={535--547},
-  year={2019},
-  publisher={IEEE}
+
+## C++ usage
+
+```cpp
+#include <faiss/IndexHNSWSegmented.h>
+#include <faiss/index_io.h>
+
+int main() {
+    faiss::IndexHNSWSegmentedFlat index(2, 16);
+    index.efConstruction = 80;
+
+    const float vectors[] = {0, 0, 1, 0, 3, 1};
+    index.add_with_labels(3, vectors, {{7}, {7, 12}, {12}});
+
+    faiss::SearchParametersHNSWSegmented filter;
+    filter.labels = {7, 12};
+    filter.mode = faiss::HNSWSegmentFilterMode::All;
+    filter.efSearch = 32;
+
+    const float query[] = {1, 0};
+    float distances[2];
+    faiss::idx_t ids[2];
+    index.search(1, query, 2, distances, ids, &filter);
+    // ids[0] == 1 and ids[1] == -1.
+
+    faiss::write_index(&index, "example.index");
 }
 ```
 
-## Join the Faiss community
+On Linux with GCC and a static build, save the example as `example.cpp` and link it with the local library.
 
-For public discussion of Faiss or for questions, visit https://github.com/facebookresearch/faiss/discussions.
+```sh
+c++ -std=c++20 -fopenmp -I . example.cpp build/faiss/libfaiss.a \
+  -llapack -lblas -o example
+./example
+```
 
-We monitor the [issues page](https://github.com/facebookresearch/faiss/issues) of the repository.
-You can report bugs, ask questions, etc.
+The index supports incremental labeled additions, `clone_index`, and persistence through `write_index` and `read_index_up`. Serialized segmented indexes use the `IHsF` format and require a build that supports this format. The [implementation report](SEGMENTED_HNSW_REPORT.md) covers layout, construction, and search in more detail.
 
-## Legal
+## Benchmarks
 
-Faiss is MIT-licensed, refer to the [LICENSE file](https://github.com/facebookresearch/faiss/blob/main/LICENSE) in the top level directory.
+The matched-budget comparison with NaviX covers YFCC, LAION1M, arXiv, TripClick, YouTube Audio, and YouTube Video. Both methods used 16 threads. NaviX construction time includes the prebuilt attribute bitmaps, and NaviX query time includes per-query bitmap composition and expansion. The [benchmark report](docs/benchmarks/README.md) documents the settings and recall ranges for all six datasets. The [CSV](docs/benchmarks/curve_points.csv) contains 522 measured points.
 
-Copyright © Meta Platforms, Inc.
+![Recall versus throughput for Faiss-SegFANN and NaviX across five datasets](docs/benchmarks/faiss_segfann_vs_navix.png)
+
+## License
+
+This repository builds on [Faiss](https://github.com/facebookresearch/faiss) from Meta Platforms, Inc. The source is distributed under the [MIT license](LICENSE). The upstream [changelog](CHANGELOG.md) and [documentation](https://github.com/facebookresearch/faiss/wiki) cover the rest of the Faiss library.

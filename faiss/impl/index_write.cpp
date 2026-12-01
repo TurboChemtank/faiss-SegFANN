@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 
 #include <faiss/invlists/InvertedListsIOHook.h>
 
@@ -28,6 +29,7 @@
 #include <faiss/IndexEDEN.h>
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
+#include <faiss/IndexHNSWSegmented.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFAdditiveQuantizer.h>
 #include <faiss/IndexIVFAdditiveQuantizerFastScan.h>
@@ -895,6 +897,30 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
         write_index_header(idxmap, f);
         write_index(idxmap->index, f);
         WRITEVECTOR(idxmap->id_map);
+    } else if (
+            const auto* segmented =
+                    dynamic_cast<const IndexHNSWSegmentedFlat*>(idx)) {
+        FAISS_THROW_IF_NOT_MSG(
+                !(io_flags & IO_FLAG_SKIP_STORAGE),
+                "Segmented HNSW requires its shared vector store");
+        uint32_t h = fourcc("IHsF");
+        WRITE1(h);
+        WRITE1(segmented->M_);
+        WRITE1(segmented->efConstruction);
+        write_index(&segmented->storage_, f);
+        WRITEVECTOR(segmented->levels_);
+        std::ostringstream rng_state;
+        rng_state.imbue(std::locale::classic());
+        rng_state << segmented->level_sampler_.rng.mt;
+        const auto rng_bytes = rng_state.str();
+        WRITEVECTOR(rng_bytes);
+        const size_t count = segmented->segments_.size();
+        WRITE1(count);
+        for (const auto& [label, segment] : segmented->segments_) {
+            WRITE1(label);
+            WRITEVECTOR(segment.ids);
+            write_HNSW(&segment.graph, f);
+        }
     } else if (const IndexHNSW* idxhnsw = dynamic_cast<const IndexHNSW*>(idx)) {
         uint32_t h = dynamic_cast<const IndexHNSWFlatPanorama*>(idx)
                 ? fourcc("IHfP")

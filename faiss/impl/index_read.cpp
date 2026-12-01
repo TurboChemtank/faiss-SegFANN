@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <memory>
 #include <optional>
 
@@ -33,6 +34,7 @@
 #include <faiss/IndexEDEN.h>
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
+#include <faiss/IndexHNSWSegmented.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFAdditiveQuantizer.h>
 #include <faiss/IndexIVFAdditiveQuantizerFastScan.h>
@@ -2630,6 +2632,102 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
                         idxp->code_size,
                         "Index2Layer codes"));
         idx = std::move(idxp);
+    } else if (h == fourcc("IHsF")) {
+        int M, ef_construction;
+        READ1(M);
+        READ1(ef_construction);
+        FAISS_THROW_IF_NOT(ef_construction > 0);
+        // Keep loaded graphs and vectors editable, including when the outer
+        // reader is capable of producing mmap or zero-copy views.
+        struct CopyingReader : IOReader {
+            IOReader& source;
+
+            explicit CopyingReader(IOReader& source) : source(source) {
+                name = source.name;
+            }
+
+            size_t operator()(void* ptr, size_t size, size_t count) override {
+                return source(ptr, size, count);
+            }
+        } copying_reader(*f);
+        auto storage = read_index_up(&copying_reader, 0);
+        auto* flat = dynamic_cast<IndexFlat*>(storage.get());
+        FAISS_THROW_IF_NOT(
+                flat && flat->ntotal >= 0 &&
+                flat->ntotal <= std::numeric_limits<HNSW::storage_idx_t>::max());
+        FAISS_THROW_IF_NOT(
+                flat->d > 0 &&
+                flat->code_size == sizeof(float) * static_cast<size_t>(flat->d));
+        auto segmented = std::make_unique<IndexHNSWSegmentedFlat>(
+                flat->d, M, flat->metric_type);
+        segmented->storage_ = std::move(*flat);
+        segmented->ntotal = segmented->storage_.ntotal;
+        segmented->efConstruction = ef_construction;
+        READVECTOR(segmented->levels_);
+        FAISS_THROW_IF_NOT(
+                segmented->levels_.size() == static_cast<size_t>(segmented->ntotal));
+        const auto& sampler = segmented->level_sampler_;
+        for (int level : segmented->levels_) {
+            FAISS_THROW_IF_NOT(
+                    level >= 0 &&
+                    static_cast<size_t>(level) < sampler.assign_probas.size());
+        }
+
+        size_t rng_size;
+        READ1(rng_size);
+        FAISS_THROW_IF_NOT(
+                rng_size <= 10000 && rng_size < get_deserialization_vector_byte_limit());
+        std::string rng_bytes(rng_size, '\0');
+        READANDCHECK(rng_bytes.data(), rng_size);
+        std::istringstream rng_state(std::move(rng_bytes));
+        rng_state.imbue(std::locale::classic());
+        FAISS_THROW_IF_NOT(
+                static_cast<bool>(rng_state >> segmented->level_sampler_.rng.mt));
+
+        size_t count;
+        READ1(count);
+        FAISS_CHECK_DESERIALIZATION_LOOP_LIMIT(count, "IHsF segment count");
+        segmented->point_labels_.resize(segmented->ntotal);
+        for (size_t i = 0; i < count; ++i) {
+            HNSWSegmentLabel label;
+            READ1(label);
+            FAISS_THROW_IF_NOT(
+                    segmented->segments_.empty() ||
+                    label > segmented->segments_.rbegin()->first);
+            auto& segment = segmented->segments_.try_emplace(label, M).first->second;
+            READVECTOR(segment.ids);
+            auto& graph = segment.graph;
+            read_HNSW(graph, &copying_reader);
+            graph.is_similarity = is_similarity_metric(segmented->metric_type);
+
+            FAISS_THROW_IF_NOT(
+                    !segment.ids.empty() &&
+                    segment.ids.size() <= static_cast<size_t>(segmented->ntotal) &&
+                    graph.levels.size() == segment.ids.size() &&
+                    graph.cum_nneighbor_per_level == sampler.cum_nneighbor_per_level &&
+                    graph.max_level >= 0 && graph.entry_point >= 0 &&
+                    graph.levels[graph.entry_point] == graph.max_level + 1);
+            for (size_t node = 0; node < segment.ids.size(); ++node) {
+                const idx_t id = segment.ids[node];
+                FAISS_THROW_IF_NOT(
+                        id >= 0 && id < segmented->ntotal &&
+                        (node == 0 || id > segment.ids[node - 1]) &&
+                        graph.levels[node] == segmented->levels_[id] + 1 &&
+                        graph.levels[node] <= graph.max_level + 1);
+                segmented->point_labels_[id].push_back(label);
+
+                for (int level = 0; level < graph.levels[node]; ++level) {
+                    size_t begin, end;
+                    graph.neighbor_range(node, level, &begin, &end);
+                    for (size_t edge = begin; edge < end; ++edge) {
+                        const auto neighbor = graph.neighbors[edge];
+                        FAISS_THROW_IF_NOT(
+                                neighbor == -1 || graph.levels[neighbor] > level);
+                    }
+                }
+            }
+        }
+        idx = std::move(segmented);
     } else if (
             h == fourcc("IHNf") || h == fourcc("IHNp") || h == fourcc("IHNs") ||
             h == fourcc("IHN2") || h == fourcc("IHNc") || h == fourcc("IHc2") ||

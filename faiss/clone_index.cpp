@@ -23,6 +23,7 @@
 #include <faiss/IndexEDEN.h>
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
+#include <faiss/IndexHNSWSegmented.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFAdditiveQuantizerFastScan.h>
 #include <faiss/IndexIVFEDEN.h>
@@ -352,6 +353,10 @@ Index* Cloner::clone_Index(const Index* index) {
         res->own_fields = true;
         res->index = clone_Index(idmap->index);
         return res;
+    } else if (
+            const auto* segmented =
+                    dynamic_cast<const IndexHNSWSegmentedFlat*>(index)) {
+        return new IndexHNSWSegmentedFlat(*segmented);
     } else if (const IndexHNSW* ihnsw = dynamic_cast<const IndexHNSW*>(index)) {
         IndexHNSW* res = clone_IndexHNSW(ihnsw);
         res->own_fields = true;
