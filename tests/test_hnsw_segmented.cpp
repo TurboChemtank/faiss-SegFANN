@@ -7,10 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
+#include <limits>
 #include <random>
+#include <string>
 
 #include <faiss/IndexHNSWSegmented.h>
 #include <faiss/clone_index.h>
+#include <faiss/impl/FaissException.h>
 #include <faiss/impl/IDSelector.h>
 #include <faiss/impl/io.h>
 #include <faiss/impl/zerocopy_io.h>
@@ -60,6 +64,61 @@ TEST(HNSWSegmented, EdgesRespectLabelsAtEveryLevel) {
     }
     EXPECT_GT(shared_upper_segments, 0);
     EXPECT_TRUE(index.neighbors(0, index.point_level(0) + 1, 200).empty());
+}
+
+TEST(HNSWSegmented, NestedFilterExpressions) {
+    constexpr auto max_label = std::numeric_limits<HNSWSegmentLabel>::max();
+    constexpr std::array vectors{0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    IndexHNSWSegmentedFlat index(1, 4);
+    index.add_with_labels(
+            vectors.size(),
+            vectors.data(),
+            {{3}, {1, 3}, {2, 3}, {1, 2, 3}, {1, 2}, {max_label}, {}});
+
+    SearchParametersHNSWSegmented params;
+    std::array<float, vectors.size()> distances{};
+    std::array<idx_t, vectors.size()> ids{};
+    const auto search = [&] {
+        index.search(
+                1,
+                vectors.data(),
+                ids.size(),
+                distances.data(),
+                ids.data(),
+                &params);
+    };
+    const auto check = [&](const std::string& expression,
+                           std::initializer_list<idx_t> expected) {
+        params.filter_expression = expression;
+        search();
+        std::vector<idx_t> padded(expected);
+        padded.resize(ids.size(), -1);
+        EXPECT_EQ(std::vector<idx_t>(ids.begin(), ids.end()), padded)
+                << expression;
+    };
+
+    for (bool bounded : {true, false}) {
+        params.bounded_queue = bounded;
+        check("(1 | 2) & 3", {1, 2, 3});
+        check("1 | 2 & 3", {1, 2, 3, 4});
+        check(" (1 & 2) | (2 & 3) ", {2, 3, 4});
+        check("(1, 999) & 3", {1, 3});
+        check("(1 & 999) | 4294967295", {5});
+        check("3 & (998 | 999)", {});
+        IDSelectorRange selector(2, 5);
+        params.sel = &selector;
+        check("(1 | 2) & 3", {2, 3});
+        params.sel = nullptr;
+    }
+
+    for (const char* invalid :
+         {" ", "1 &", "(1 | 2", "1 2", "1 || 2", "4294967296"}) {
+        params.filter_expression = invalid;
+        EXPECT_THROW(search(), FaissException) << invalid;
+    }
+    params.filter_expression = "(1 | 2) & 3";
+    params.labels = {1};
+    EXPECT_THROW(search(), FaissException);
 }
 
 TEST(HNSWSegmented, SearchAndRoundTrip) {
@@ -156,6 +215,11 @@ TEST(HNSWSegmented, SearchAndRoundTrip) {
         check(*loaded, &params, {1, 5});
         check(*cloned, &params, {1, 5});
         check(*loaded_via_zero_copy, &params, {1, 5});
+        params.labels.clear();
+        params.filter_expression = "(1 | 2) & 3";
+        check(*loaded, &params, {3});
+        params.filter_expression.clear();
+        params.labels = {1, 2};
 
         auto* editable = dynamic_cast<IndexHNSWSegmentedFlat*>(
                 loaded_via_zero_copy.get());

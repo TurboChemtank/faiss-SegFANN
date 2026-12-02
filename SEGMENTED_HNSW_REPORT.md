@@ -21,8 +21,11 @@ SegFANN 给每个点保存排序后的标签集合，并为每个标签分配一
 | `Any`（OR） | 各命中标签从各自最高层入口走到第 0 层，然后合并各段的 top‑K | 至少含一个查询标签，全局 ID 去重 |
 | `All`（AND） | 走查询标签中点数最少的段 | 包含全部查询标签 |
 | `Equal`（标签集合相等） | 走查询标签中点数最少的段 | 标签集合与查询集合完全相同 |
+| `filter_expression` | 递归选择覆盖所有匹配点的标签段 | 满足完整布尔表达式，全局 ID 去重 |
 
-SegFANN 的 OR 搜索可以在一次遍历中随扩展点切换标签段。本实现的 OR 独立搜索每个标签段，`efSearch` 按段生效。这样可直接复用 Faiss 的上层贪心导航和底层搜索。在高覆盖、多标签查询中，同一个点可能在不同段里被重复计算距离。普通 `IDSelector` 可叠加使用，接收全局 ID。AND 和 Equal 的候选可以作为导航点，匹配条件只在接收结果时应用。 [查询代码](faiss/IndexHNSWSegmented.cpp)
+SegFANN 的 OR 搜索可以在一次遍历中随扩展点切换标签段。本实现独立搜索选中的各个标签段，`efSearch` 按段生效。这样可直接复用 Faiss 的上层贪心导航和底层搜索。在高覆盖、多标签查询中，同一个点可能在不同段里被重复计算距离。普通 `IDSelector` 可叠加使用，接收全局 ID。
+
+每批查询解析一次表达式，叶子是十进制 `uint32_t` 标签 ID。`&` 优先于 `|` 和 `,`，括号可调整优先级。对 OR，合并各可满足分支的标签段。对 AND，选一个能覆盖该分支全部匹配点的子表达式，优先选择所需标签段总点数最少的子表达式。例如 `(7 | 21) & 12` 可以走第 12 段，也可以走第 7、21 段，具体取决于段的大小和存在情况。完整表达式在候选进入结果时检查，图导航可以经过不满足条件的点。 [查询代码](faiss/IndexHNSWSegmented.cpp)
 
 ## C++ 用法与验证
 
@@ -36,8 +39,7 @@ const float base[] = {0, 0, 1, 0, 3, 1};
 index.add_with_labels(3, base, {{7}, {7, 12}, {12}});
 
 faiss::SearchParametersHNSWSegmented params;
-params.labels = {7, 12};
-params.mode = faiss::HNSWSegmentFilterMode::All;
+params.filter_expression = "(7 | 21) & 12";
 params.efSearch = 32;
 
 const float query[] = {1, 0};
@@ -48,9 +50,9 @@ index.search(1, query, 2, distances, ids, &params);
 faiss::write_index(&index, "example.index");
 ```
 
-C++ CPU 接口支持 float32、L2 和内积。普通 `search()` 会在共享向量库上做精确搜索。过滤搜索同一批使用一套标签条件。新类型支持 `write_index`、`read_index_up`、`clone_index` 和载入后追加。文件包含扩展类型 `IHsF`，读取端需要包含这次实现。Python、GPU 和 SegFANN 的嵌套布尔表达式解析器属于当前接口范围之外。
+C++ CPU 接口支持 float32、L2 和内积。普通 `search()` 会在共享向量库上做精确搜索。过滤搜索同一批使用一套标签条件，传入 `filter_expression` 时应将 `labels` 留空。新类型支持 `write_index`、`read_index_up`、`clone_index` 和载入后追加。文件包含扩展类型 `IHsF`，读取端需要包含这次实现。
 
-新增测试检查跨层边的标签和层高约束，确认同一个多标签点在上层有不同邻接段，并测试 L2、内积、OR、AND、Equal、外部选择器、结果填尾以及序列化和追加。CPU C++ 测试共 227 项通过，9 项 SIMD 相关测试跳过。 [测试代码](tests/test_hnsw_segmented.cpp)
+测试检查跨层边的标签和层高约束，确认同一个多标签点在上层有不同邻接段，并测试 L2、内积、OR、AND、Equal、嵌套表达式及其优先级、外部选择器、结果填尾以及序列化和追加。 [测试代码](tests/test_hnsw_segmented.cpp)
 
 ```bash
 cmake -S . -B build \

@@ -39,8 +39,7 @@ int main() {
     index.add_with_labels(3, vectors, {{7}, {7, 12}, {12}});
 
     faiss::SearchParametersHNSWSegmented filter;
-    filter.labels = {7, 12};
-    filter.mode = faiss::HNSWSegmentFilterMode::All;
+    filter.filter_expression = "(7 | 21) & 12";
     filter.efSearch = 32;
 
     const float query[] = {1, 0};
@@ -52,6 +51,8 @@ int main() {
     faiss::write_index(&index, "example.index");
 }
 ```
+
+Use decimal `uint32_t` label IDs, `&` for AND, and `|` or `,` for OR. AND binds more tightly than OR, and parentheses can group subexpressions. Leave `filter.labels` empty when setting `filter_expression`. One expression applies to the whole `search()` batch, and every returned ID must satisfy it.
 
 On Linux with GCC and a static build, save the example as `example.cpp` and link it with the local library.
 
@@ -65,9 +66,9 @@ The index supports incremental labeled additions, `clone_index`, and persistence
 
 ## Benchmarks
 
-The matched-budget comparison with NaviX covers YFCC, LAION1M, arXiv, TripClick, YouTube Audio, and YouTube Video. Both methods used 16 threads. NaviX construction time includes the prebuilt attribute bitmaps, and NaviX query time includes per-query bitmap composition and expansion. The [benchmark report](docs/benchmarks/README.md) documents the settings and recall ranges for all six datasets. The [CSV](docs/benchmarks/curve_points.csv) contains 522 measured points.
+The search rerun covers YFCC, LAION1M, arXiv, TripClick, YouTube Audio, and YouTube Video. Faiss-SegFANN reused its existing indexes and ran with 16 threads. OR and AND use `filter_expression`, and EQUAL checks exact label-set equality. The comparison uses the previously measured NaviX curves, including per-query bitmap composition and expansion. The [rerun report](docs/benchmarks/expression/README.md) includes 240 new search measurements and 282 NaviX baseline points. The [original matched-budget report](docs/benchmarks/README.md) records construction time and graph degree.
 
-![Recall versus throughput for Faiss-SegFANN and NaviX across five datasets](docs/benchmarks/faiss_segfann_vs_navix.png)
+![Recall versus throughput for the Faiss-SegFANN rerun and NaviX baseline across five datasets](docs/benchmarks/expression/faiss_segfann_vs_navix.png)
 
 ## License
 

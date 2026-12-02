@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <limits>
+#include <optional>
+#include <string_view>
 #include <unordered_set>
 
 #include <faiss/impl/DistanceComputer.h>
@@ -77,21 +81,153 @@ struct OwnedSegmentDistanceComputer : SegmentDistanceComputer {
               storage_distance(std::move(distance)) {}
 };
 
+} // namespace
+
+struct IndexHNSWSegmentedFlat::FilterExpression {
+    enum class Op { Label, And, Or };
+
+    Op op;
+    Label label = 0;
+    std::vector<FilterExpression> children;
+
+    bool matches(const LabelSet& labels) const {
+        if (op == Op::Label) {
+            return std::binary_search(labels.begin(), labels.end(), label);
+        }
+        const auto matches_child = [&](const FilterExpression& child) {
+            return child.matches(labels);
+        };
+        return op == Op::And
+                ? std::all_of(children.begin(), children.end(), matches_child)
+                : std::any_of(children.begin(), children.end(), matches_child);
+    }
+
+    // Every matching point has at least one of these labels. Missing segments
+    // make a leaf impossible. AND needs one child cover, while OR needs all
+    // viable child covers.
+    template <class SegmentSize>
+    LabelSet navigation_labels(const SegmentSize& size_of) const {
+        if (op == Op::Label) {
+            return size_of(label) > 0 ? LabelSet{label} : LabelSet{};
+        }
+        LabelSet labels;
+        size_t best_cost = std::numeric_limits<size_t>::max();
+        for (const auto& child : children) {
+            auto route = child.navigation_labels(size_of);
+            if (op == Op::Or) {
+                labels.insert(labels.end(), route.begin(), route.end());
+                continue;
+            }
+            if (route.empty()) {
+                return {};
+            }
+            size_t cost = 0;
+            for (Label candidate : route) {
+                cost += size_of(candidate);
+            }
+            if (cost < best_cost) {
+                best_cost = cost;
+                labels = std::move(route);
+            }
+        }
+        normalize(labels);
+        return labels;
+    }
+
+    struct Parser;
+};
+
+struct IndexHNSWSegmentedFlat::FilterExpression::Parser {
+    std::string_view text;
+    size_t pos = 0;
+
+    FilterExpression parse() {
+        auto result = parse_or(0);
+        skip_space();
+        FAISS_THROW_IF_NOT_FMT(
+                pos == text.size(), "Unexpected filter token at byte %zu", pos);
+        return result;
+    }
+
+    void skip_space() {
+        while (pos < text.size() &&
+               std::isspace(static_cast<unsigned char>(text[pos]))) {
+            ++pos;
+        }
+    }
+
+    bool take(char token) {
+        skip_space();
+        if (pos == text.size() || text[pos] != token) {
+            return false;
+        }
+        ++pos;
+        return true;
+    }
+
+    FilterExpression parse_or(size_t depth) {
+        auto first = parse_and(depth);
+        if (!take('|') && !take(',')) {
+            return first;
+        }
+        FilterExpression result{Op::Or, 0, {}};
+        result.children.push_back(std::move(first));
+        do {
+            result.children.push_back(parse_and(depth));
+        } while (take('|') || take(','));
+        return result;
+    }
+
+    FilterExpression parse_and(size_t depth) {
+        auto first = parse_primary(depth);
+        if (!take('&')) {
+            return first;
+        }
+        FilterExpression result{Op::And, 0, {}};
+        result.children.push_back(std::move(first));
+        do {
+            result.children.push_back(parse_primary(depth));
+        } while (take('&'));
+        return result;
+    }
+
+    FilterExpression parse_primary(size_t depth) {
+        if (take('(')) {
+            FAISS_THROW_IF_NOT_MSG(depth < 128, "Filter nesting exceeds 128");
+            auto result = parse_or(depth + 1);
+            FAISS_THROW_IF_NOT_FMT(take(')'), "Expected ')' at byte %zu", pos);
+            return result;
+        }
+        Label label = 0;
+        const char* end = text.data() + text.size();
+        auto [after, error] = std::from_chars(text.data() + pos, end, label);
+        FAISS_THROW_IF_NOT_FMT(
+                error == std::errc(),
+                "Expected a uint32 label at byte %zu",
+                pos);
+        pos = static_cast<size_t>(after - text.data());
+        return {Op::Label, label, {}};
+    }
+};
+
 /// Result eligibility is checked independently of graph traversal.
-struct SegmentSelector : IDSelector {
+struct IndexHNSWSegmentedFlat::SegmentSelector : IDSelector {
     const std::vector<idx_t>& ids;
     const std::vector<LabelSet>& point_labels;
     const LabelSet& query;
+    const FilterExpression* expression;
     const SearchParametersHNSWSegmented& params;
 
     SegmentSelector(
             const std::vector<idx_t>& ids,
             const std::vector<LabelSet>& point_labels,
             const LabelSet& query,
+            const FilterExpression* expression,
             const SearchParametersHNSWSegmented& params)
             : ids(ids),
               point_labels(point_labels),
               query(query),
+              expression(expression),
               params(params) {}
 
     bool is_member(idx_t local_id) const override {
@@ -100,6 +236,9 @@ struct SegmentSelector : IDSelector {
             return false;
         }
         const auto& labels = point_labels[id];
+        if (expression) {
+            return expression->matches(labels);
+        }
         switch (params.mode) {
             case HNSWSegmentFilterMode::Any:
                 return true;
@@ -115,8 +254,6 @@ struct SegmentSelector : IDSelector {
         return false;
     }
 };
-
-} // namespace
 
 IndexHNSWSegmentedFlat::IndexHNSWSegmentedFlat(
         idx_t d,
@@ -235,6 +372,7 @@ template <class C>
 void IndexHNSWSegmentedFlat::search_segments(
         const std::vector<const Segment*>& segments,
         const std::vector<Label>& query_labels,
+        const FilterExpression* expression,
         const SearchParametersHNSWSegmented& params,
         idx_t n,
         const float* x,
@@ -291,11 +429,16 @@ void IndexHNSWSegmentedFlat::search_segments(
                             size, segment->graph.use_visited_hashset);
                     SegmentDistanceComputer distance(*base, segment->ids);
                     SegmentSelector selector(
-                            segment->ids, point_labels_, query_labels, params);
+                            segment->ids,
+                            point_labels_,
+                            query_labels,
+                            expression,
+                            params);
                     SearchParametersHNSW graph_params = params;
                     graph_params.efSearch =
                             std::min<size_t>(params.efSearch, size);
-                    if (params.mode != HNSWSegmentFilterMode::Any ||
+                    if (expression ||
+                        params.mode != HNSWSegmentFilterMode::Any ||
                         params.sel) {
                         graph_params.sel = &selector;
                     }
@@ -348,39 +491,74 @@ void IndexHNSWSegmentedFlat::search(
         return;
     }
     FAISS_THROW_IF_NOT(filter->efSearch > 0);
-    FAISS_THROW_IF_NOT(
-            filter->mode == HNSWSegmentFilterMode::Any ||
-            filter->mode == HNSWSegmentFilterMode::All ||
-            filter->mode == HNSWSegmentFilterMode::Equal);
-
-    auto query_labels = filter->labels;
-    normalize(query_labels);
-    FAISS_THROW_IF_NOT_MSG(
-            !query_labels.empty(), "The segment filter is empty");
+    LabelSet query_labels;
+    std::optional<FilterExpression> expression;
     std::vector<const Segment*> selected;
-    bool require_all = filter->mode != HNSWSegmentFilterMode::Any;
-    for (Label label : query_labels) {
-        auto it = segments_.find(label);
-        if (it == segments_.end()) {
-            if (require_all) {
-                selected.clear();
-                break;
-            }
-            continue;
+    if (!filter->filter_expression.empty()) {
+        FAISS_THROW_IF_NOT_MSG(
+                filter->labels.empty(),
+                "Specify either labels or a filter expression");
+        expression.emplace(
+                FilterExpression::Parser{filter->filter_expression}.parse());
+        const auto size_of = [&](Label label) -> size_t {
+            auto it = segments_.find(label);
+            return it == segments_.end() ? 0 : it->second.ids.size();
+        };
+        for (Label label : expression->navigation_labels(size_of)) {
+            selected.push_back(&segments_.at(label));
         }
-        const Segment* segment = &it->second;
-        if (!require_all || selected.empty()) {
-            selected.push_back(segment);
-        } else if (segment->ids.size() < selected.front()->ids.size()) {
-            selected.front() = segment;
+    } else {
+        FAISS_THROW_IF_NOT(
+                filter->mode == HNSWSegmentFilterMode::Any ||
+                filter->mode == HNSWSegmentFilterMode::All ||
+                filter->mode == HNSWSegmentFilterMode::Equal);
+        query_labels = filter->labels;
+        normalize(query_labels);
+        FAISS_THROW_IF_NOT_MSG(
+                !query_labels.empty(), "The segment filter is empty");
+
+        const bool require_all = filter->mode != HNSWSegmentFilterMode::Any;
+        for (Label label : query_labels) {
+            auto it = segments_.find(label);
+            if (it == segments_.end()) {
+                if (require_all) {
+                    selected.clear();
+                    break;
+                }
+                continue;
+            }
+            const Segment* segment = &it->second;
+            if (!require_all || selected.empty()) {
+                selected.push_back(segment);
+            } else if (segment->ids.size() < selected.front()->ids.size()) {
+                selected.front() = segment;
+            }
         }
     }
+    const FilterExpression* parsed_expression =
+            expression ? &*expression : nullptr;
     if (metric_type == METRIC_INNER_PRODUCT) {
         search_segments<HNSW::C_similarity>(
-                selected, query_labels, *filter, n, x, k, distances, labels);
+                selected,
+                query_labels,
+                parsed_expression,
+                *filter,
+                n,
+                x,
+                k,
+                distances,
+                labels);
     } else {
         search_segments<HNSW::C_distance>(
-                selected, query_labels, *filter, n, x, k, distances, labels);
+                selected,
+                query_labels,
+                parsed_expression,
+                *filter,
+                n,
+                x,
+                k,
+                distances,
+                labels);
     }
 }
 

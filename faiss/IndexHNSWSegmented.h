@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <faiss/IndexFlat.h>
@@ -25,6 +26,10 @@ enum class HNSWSegmentFilterMode { Any, All, Equal };
 struct SearchParametersHNSWSegmented : SearchParametersHNSW {
     std::vector<HNSWSegmentLabel> labels;
     HNSWSegmentFilterMode mode = HNSWSegmentFilterMode::Any;
+
+    /// Optional expression over decimal label IDs, using &, |, commas (OR),
+    /// and parentheses. & binds tighter than OR. Leave labels empty to use it.
+    std::string filter_expression;
 };
 
 /** HNSW with a neighbor segment for every (point, level, label).
@@ -71,6 +76,9 @@ struct IndexHNSWSegmentedFlat : Index {
             const;
 
    private:
+    struct FilterExpression;
+    struct SegmentSelector;
+
     struct Segment {
         explicit Segment(int M) : graph(M) {}
         HNSW graph;
@@ -88,6 +96,7 @@ struct IndexHNSWSegmentedFlat : Index {
     void search_segments(
             const std::vector<const Segment*>& segments,
             const std::vector<HNSWSegmentLabel>& query_labels,
+            const FilterExpression* expression,
             const SearchParametersHNSWSegmented& params,
             idx_t n,
             const float* x,
