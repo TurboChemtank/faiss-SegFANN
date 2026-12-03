@@ -916,10 +916,10 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
         WRITEVECTOR(rng_bytes);
         const size_t count = segmented->segments_.size();
         WRITE1(count);
-        for (const auto& [label, segment] : segmented->segments_) {
-            WRITE1(label);
-            WRITEVECTOR(segment.ids);
-            write_HNSW(&segment.graph, f);
+        for (const auto& segment : segmented->segments_) {
+            WRITE1(segment->label);
+            WRITEVECTOR(segment->ids);
+            write_HNSW(&segment->graph, f);
         }
     } else if (const IndexHNSW* idxhnsw = dynamic_cast<const IndexHNSW*>(idx)) {
         uint32_t h = dynamic_cast<const IndexHNSWFlatPanorama*>(idx)

@@ -1,0 +1,570 @@
+{
+  "yfcc": {
+    "seg": {
+      "points": 1000000.0,
+      "dim": 192,
+      "m": 4,
+      "ef_construction": 80,
+      "mean_base_degree": 54.263161,
+      "mean_all_layer_degree": 63.097317,
+      "dimension": 192.0,
+      "threads": 16.0,
+      "M": 4.0,
+      "efConstruction": 80.0,
+      "build_seconds": 251.702,
+      "points_per_second": 3972.95,
+      "serialized_bytes": 1322985237.0,
+      "path": "yfcc_seg_M4_C80.index",
+      "bytes": 1322985237
+    },
+    "navix": {
+      "M": 28.0,
+      "efConstruction": 375.0,
+      "points": 1000000.0,
+      "base_cap": 55.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 233.967938873,
+      "mean_base_degree": 54.995031,
+      "mean_all_layer_degree": 55.716898,
+      "path": "yfcc_navix_M28_C375_D55.index",
+      "bytes": 1004141774,
+      "time_with_bitmaps": 248.292529546
+    },
+    "bitmaps": {
+      "attribute_masks": 181931.0,
+      "cardinality_masks": 425.0,
+      "bitmaps_bytes": 22794500000.0,
+      "attribute_mask_build_s": 14.324590673
+    },
+    "bounded_queue": {
+      "or": 0,
+      "and": 0,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "yfcc_acorn_M20_G12_B43_C325_N0.index",
+      "bytes": 1122423326,
+      "build_log": "yfcc_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        73,
+        75,
+        4
+      ],
+      "index": "M73_C75_L4",
+      "lssg": {
+        "points": 1000000,
+        "seconds": 287.42513,
+        "insertion_seconds": 277.9366,
+        "scope_seconds": 9.48853,
+        "degree": 42.7328,
+        "layer_degrees": [
+          4.3953,
+          6.3568,
+          10.6296,
+          21.351
+        ],
+        "bytes": 1082305590
+      },
+      "faiss_segfann": {
+        "seconds": 251.702,
+        "degree": 54.263161,
+        "bytes": 1322985237
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        640,
+        1024,
+        1536,
+        2048
+      ],
+      "files": [
+        "yfcc_lssg_M73_C75_L4.poi",
+        "yfcc_lssg_M73_C75_L4.sco"
+      ]
+    }
+  },
+  "LAION1M": {
+    "seg": {
+      "points": 1000448.0,
+      "dim": 512,
+      "m": 18,
+      "ef_construction": 100,
+      "mean_base_degree": 25.026338200486183,
+      "mean_all_layer_degree": 25.972371377622824,
+      "dimension": 512.0,
+      "threads": 16.0,
+      "M": 18.0,
+      "efConstruction": 100.0,
+      "build_seconds": 61.5634,
+      "points_per_second": 16250.7,
+      "serialized_bytes": 2320943519.0,
+      "path": "LAION1M_seg_M18_C100.index",
+      "bytes": 2320943519
+    },
+    "navix": {
+      "M": 13.0,
+      "efConstruction": 100.0,
+      "points": 1000448.0,
+      "base_cap": 26.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 64.145482844,
+      "mean_base_degree": 25.818543293,
+      "mean_all_layer_degree": 26.621892392,
+      "path": "LAION1M_navix_M13_C100_D26.index",
+      "bytes": 2169297330,
+      "time_with_bitmaps": 64.175883319
+    },
+    "bitmaps": {
+      "attribute_masks": 30.0,
+      "cardinality_masks": 3.0,
+      "bitmaps_bytes": 4126848.0,
+      "attribute_mask_build_s": 0.030400475
+    },
+    "bounded_queue": {
+      "or": 0,
+      "and": 0,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "LAION1M_acorn_M10_G4_B21_C36_N0.index",
+      "bytes": 2222775870,
+      "build_log": "LAION1M_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        38,
+        21,
+        2
+      ],
+      "index": "M38_C21_L2",
+      "lssg": {
+        "points": 1000448,
+        "seconds": 68.393295,
+        "insertion_seconds": 68.0944,
+        "scope_seconds": 0.298895,
+        "degree": 17.52,
+        "layer_degrees": [
+          9.2198,
+          8.3002
+        ],
+        "bytes": 2139502522
+      },
+      "faiss_segfann": {
+        "seconds": 61.5634,
+        "degree": 25.026338200486183,
+        "bytes": 2320943519
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        640,
+        1024,
+        1536,
+        2048
+      ],
+      "files": [
+        "LAION1M_lssg_M38_C21_L2.poi",
+        "LAION1M_lssg_M38_C21_L2.sco"
+      ]
+    }
+  },
+  "arxiv": {
+    "seg": {
+      "points": 132687.0,
+      "dim": 768,
+      "m": 10,
+      "ef_construction": 160,
+      "mean_base_degree": 38.87863166700581,
+      "mean_all_layer_degree": 41.367353244854435,
+      "dimension": 768.0,
+      "threads": 16.0,
+      "M": 10.0,
+      "efConstruction": 160.0,
+      "build_seconds": 47.9779,
+      "points_per_second": 2765.59,
+      "serialized_bytes": 461852752.0,
+      "path": "arxiv_seg_M10_C160.index",
+      "bytes": 461852752
+    },
+    "navix": {
+      "M": 20.0,
+      "efConstruction": 530.0,
+      "points": 132687.0,
+      "base_cap": 39.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 52.718285627,
+      "mean_base_degree": 38.928063789,
+      "mean_all_layer_degree": 39.599274985,
+      "path": "arxiv_navix_M20_C530_D39.index",
+      "bytes": 430475878,
+      "time_with_bitmaps": 52.76506062
+    },
+    "bitmaps": {
+      "attribute_masks": 4231.0,
+      "cardinality_masks": 63.0,
+      "bitmaps_bytes": 71246048.0,
+      "attribute_mask_build_s": 0.046774993
+    },
+    "bounded_queue": {
+      "or": 1,
+      "and": 0,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "arxiv_acorn_M16_G11_B32_C225_N0.index",
+      "bytes": 445265602,
+      "build_log": "arxiv_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        33,
+        217,
+        4
+      ],
+      "index": "M33_C217_L4",
+      "lssg": {
+        "points": 132687,
+        "seconds": 46.43415,
+        "insertion_seconds": 45.859,
+        "scope_seconds": 0.57515,
+        "degree": 38.5366,
+        "layer_degrees": [
+          5.78,
+          7.6816,
+          11.0758,
+          13.9993
+        ],
+        "bytes": 443394782
+      },
+      "faiss_segfann": {
+        "seconds": 47.9779,
+        "degree": 38.87863166700581,
+        "bytes": 461852752
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384
+      ],
+      "files": [
+        "arxiv_lssg_M33_C217_L4.poi",
+        "arxiv_lssg_M33_C217_L4.sco"
+      ]
+    }
+  },
+  "tripclick": {
+    "seg": {
+      "points": 1055976.0,
+      "dim": 768,
+      "m": 18,
+      "ef_construction": 120,
+      "mean_base_degree": 19.608032758320263,
+      "mean_all_layer_degree": 20.27718432994689,
+      "dimension": 768.0,
+      "threads": 16.0,
+      "M": 18.0,
+      "efConstruction": 120.0,
+      "build_seconds": 65.1204,
+      "points_per_second": 16215.7,
+      "serialized_bytes": 3448423562.0,
+      "path": "tripclick_seg_M18_C120.index",
+      "bytes": 3448423562
+    },
+    "navix": {
+      "M": 10.0,
+      "efConstruction": 65.0,
+      "points": 1055976.0,
+      "base_cap": 20.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 69.89263991,
+      "mean_base_degree": 19.743255529,
+      "mean_all_layer_degree": 20.55219058,
+      "path": "tripclick_navix_M10_C65_D20.index",
+      "bytes": 3345808286,
+      "time_with_bitmaps": 69.917253239
+    },
+    "bitmaps": {
+      "attribute_masks": 29.0,
+      "cardinality_masks": 8.0,
+      "bitmaps_bytes": 4884000.0,
+      "attribute_mask_build_s": 0.024613329
+    },
+    "bounded_queue": {
+      "or": 0,
+      "and": 1,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "tripclick_acorn_M8_G4_B19_C30_N0.index",
+      "bytes": 3406880526,
+      "build_log": "tripclick_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        26,
+        19,
+        2
+      ],
+      "index": "M26_C19_L2",
+      "lssg": {
+        "points": 1055976,
+        "seconds": 57.965476,
+        "insertion_seconds": 57.1434,
+        "scope_seconds": 0.822076,
+        "degree": 15.4625,
+        "layer_degrees": [
+          8.0137,
+          7.4488
+        ],
+        "bytes": 3331748414
+      },
+      "faiss_segfann": {
+        "seconds": 65.1204,
+        "degree": 19.608032758320263,
+        "bytes": 3448423562
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        640,
+        1024,
+        1536,
+        2048
+      ],
+      "files": [
+        "tripclick_lssg_M26_C19_L2.poi",
+        "tripclick_lssg_M26_C19_L2.sco"
+      ]
+    }
+  },
+  "ytb_audio": {
+    "seg": {
+      "points": 5000000.0,
+      "dim": 128,
+      "m": 10,
+      "ef_construction": 80,
+      "mean_base_degree": 24.7258432,
+      "mean_all_layer_degree": 25.955036,
+      "dimension": 128.0,
+      "threads": 16.0,
+      "M": 10.0,
+      "efConstruction": 80.0,
+      "build_seconds": 240.407,
+      "points_per_second": 20798.0,
+      "serialized_bytes": 4153390526.0,
+      "path": "ytb_audio_seg_M10_C80.index",
+      "bytes": 4153390526
+    },
+    "navix": {
+      "M": 13.0,
+      "efConstruction": 172.0,
+      "points": 5000000.0,
+      "base_cap": 25.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 256.639339213,
+      "mean_base_degree": 24.8742964,
+      "mean_all_layer_degree": 25.611224,
+      "path": "ytb_audio_navix_M13_C172_D25.index",
+      "bytes": 3141694038,
+      "time_with_bitmaps": 261.03007229900004
+    },
+    "bitmaps": {
+      "attribute_masks": 3862.0,
+      "cardinality_masks": 23.0,
+      "bitmaps_bytes": 2428125000.0,
+      "attribute_mask_build_s": 4.390733086
+    },
+    "bounded_queue": {
+      "or": 0,
+      "and": 0,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "ytb_audio_acorn_M10_G8_B23_C126_N0.index",
+      "bytes": 3558008638,
+      "build_log": "ytb_audio_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        32,
+        24,
+        2
+      ],
+      "index": "M32_C24_L2",
+      "lssg": {
+        "points": 5000000,
+        "seconds": 408.32673,
+        "insertion_seconds": 399.0341,
+        "scope_seconds": 9.29263,
+        "degree": 15.2199,
+        "layer_degrees": [
+          5.5576,
+          9.6623
+        ],
+        "bytes": 3043439534
+      },
+      "faiss_segfann": {
+        "seconds": 240.407,
+        "degree": 24.7258432,
+        "bytes": 4153390526
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        640,
+        1024,
+        1536,
+        2048,
+        3072,
+        4096
+      ],
+      "files": [
+        "ytb_audio_lssg_M32_C24_L2.poi",
+        "ytb_audio_lssg_M32_C24_L2.sco"
+      ]
+    }
+  },
+  "ytb_video": {
+    "seg": {
+      "points": 1000000.0,
+      "dim": 1024,
+      "m": 10,
+      "ef_construction": 100,
+      "mean_base_degree": 7.97065,
+      "mean_all_layer_degree": 8.753762,
+      "dimension": 1024.0,
+      "threads": 16.0,
+      "M": 10.0,
+      "efConstruction": 100.0,
+      "build_seconds": 197.931,
+      "points_per_second": 5052.28,
+      "serialized_bytes": 4415541133.0,
+      "path": "ytb_video_seg_M10_C100.index",
+      "bytes": 4415541133
+    },
+    "navix": {
+      "M": 5.0,
+      "efConstruction": 1632.0,
+      "points": 1000000.0,
+      "base_cap": 9.0,
+      "fill_level0": 1.0,
+      "threads": 16.0,
+      "build_seconds": 211.411090462,
+      "mean_base_degree": 7.784496,
+      "mean_all_layer_degree": 8.229752,
+      "path": "ytb_video_navix_M5_C1632_D9.index",
+      "bytes": 4148989910,
+      "time_with_bitmaps": 211.852502004
+    },
+    "bitmaps": {
+      "attribute_masks": 3862.0,
+      "cardinality_masks": 20.0,
+      "bitmaps_bytes": 485250000.0,
+      "attribute_mask_build_s": 0.441411542
+    },
+    "bounded_queue": {
+      "or": 0,
+      "and": 1,
+      "equal": 0
+    },
+    "acorn": {
+      "path": "ytb_video_acorn_M4_G20_B7_C145_N0.index",
+      "bytes": 4266588574,
+      "build_log": "ytb_video_acorn_build.log"
+    },
+    "lssg": {
+      "params": [
+        9,
+        210,
+        4
+      ],
+      "index": "M9_C210_L4",
+      "lssg": {
+        "points": 1000000,
+        "seconds": 205.562182,
+        "insertion_seconds": 204.6387,
+        "scope_seconds": 0.923482,
+        "degree": 7.1352,
+        "layer_degrees": [
+          2.0866,
+          1.4892,
+          1.7588,
+          1.8007
+        ],
+        "bytes": 4181895330
+      },
+      "faiss_segfann": {
+        "seconds": 197.931,
+        "degree": 7.97065,
+        "bytes": 4415541133
+      },
+      "widths": [
+        10,
+        16,
+        24,
+        40,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        640,
+        1024,
+        1536,
+        2048
+      ],
+      "files": [
+        "ytb_video_lssg_M9_C210_L4.poi",
+        "ytb_video_lssg_M9_C210_L4.sco"
+      ]
+    }
+  }
+}

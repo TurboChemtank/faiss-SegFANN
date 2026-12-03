@@ -26,6 +26,30 @@ using namespace faiss;
 using Mode = HNSWSegmentFilterMode;
 using LabelSet = std::vector<HNSWSegmentLabel>;
 
+TEST(HNSWSegmented, SearchesDisjointAndOverlappingSegmentsTogether) {
+    constexpr auto sparse = std::numeric_limits<HNSWSegmentLabel>::max();
+    const std::array vectors{0.f, 2.f, 5.f, 9.f, 11.f};
+    IndexHNSWSegmentedFlat index(1, 4);
+    index.add_with_labels(3, vectors.data(), {{0}, {1}, {0, 1}});
+    index.add_with_labels(2, vectors.data() + 3, {{sparse}, {63}});
+
+    SearchParametersHNSWSegmented params;
+    params.filter_expression = "0 | 1 | 63 | 4294967295";
+    params.efSearch = 8;
+    constexpr float query = 0.f;
+    std::array<float, 5> distances;
+    std::array<idx_t, 5> ids;
+    hnsw_stats.reset();
+    index.search(1, &query, ids.size(), distances.data(), ids.data(), &params);
+    EXPECT_EQ(ids, (std::array<idx_t, 5>{0, 1, 2, 3, 4}));
+    EXPECT_EQ(hnsw_stats.n1, 1);
+
+    auto copy = std::unique_ptr<Index>(clone_index(&index));
+    index.reset();
+    copy->search(1, &query, ids.size(), distances.data(), ids.data(), &params);
+    EXPECT_EQ(ids, (std::array<idx_t, 5>{0, 1, 2, 3, 4}));
+}
+
 TEST(HNSWSegmented, EdgesRespectLabelsAtEveryLevel) {
     constexpr int count = 512;
     std::vector<float> vectors(count);
@@ -64,6 +88,13 @@ TEST(HNSWSegmented, EdgesRespectLabelsAtEveryLevel) {
     }
     EXPECT_GT(shared_upper_segments, 0);
     EXPECT_TRUE(index.neighbors(0, index.point_level(0) + 1, 200).empty());
+
+    IndexHNSWSegmentedFlat single_label(1, 4);
+    single_label.add_with_labels(
+            count, vectors.data(), std::vector<LabelSet>(count, {100}));
+    for (idx_t id = 0; id < count; ++id) {
+        EXPECT_EQ(index.point_level(id), single_label.point_level(id));
+    }
 }
 
 TEST(HNSWSegmented, NestedFilterExpressions) {

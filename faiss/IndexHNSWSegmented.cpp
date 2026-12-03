@@ -10,21 +10,24 @@
 #include <cctype>
 #include <charconv>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <string_view>
-#include <unordered_set>
 
+#include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/FaissException.h>
 #include <faiss/impl/IDSelector.h>
-#include <faiss/impl/ResultHandler.h>
-#include <faiss/impl/VisitedTable.h>
 
 namespace faiss {
 namespace {
 
 using Label = HNSWSegmentLabel;
 using LabelSet = std::vector<Label>;
+
+bool labels_less(std::span<const Label> a, std::span<const Label> b) {
+    return std::ranges::lexicographical_compare(a, b);
+}
 
 void normalize(LabelSet& labels) {
     std::sort(labels.begin(), labels.end());
@@ -90,7 +93,18 @@ struct IndexHNSWSegmentedFlat::FilterExpression {
     Label label = 0;
     std::vector<FilterExpression> children;
 
-    bool matches(const LabelSet& labels) const {
+    bool is_disjunction() const {
+        return op == Op::Label ||
+                (op == Op::Or &&
+                 std::all_of(
+                         children.begin(),
+                         children.end(),
+                         [](const auto& child) {
+                             return child.is_disjunction();
+                         }));
+    }
+
+    bool matches(std::span<const Label> labels) const {
         if (op == Op::Label) {
             return std::binary_search(labels.begin(), labels.end(), label);
         }
@@ -211,49 +225,76 @@ struct IndexHNSWSegmentedFlat::FilterExpression::Parser {
 };
 
 /// Result eligibility is checked independently of graph traversal.
-struct IndexHNSWSegmentedFlat::SegmentSelector : IDSelector {
-    const std::vector<idx_t>& ids;
-    const std::vector<LabelSet>& point_labels;
-    const LabelSet& query;
-    const FilterExpression* expression;
-    const SearchParametersHNSWSegmented& params;
-
-    SegmentSelector(
-            const std::vector<idx_t>& ids,
-            const std::vector<LabelSet>& point_labels,
-            const LabelSet& query,
-            const FilterExpression* expression,
-            const SearchParametersHNSWSegmented& params)
-            : ids(ids),
-              point_labels(point_labels),
-              query(query),
-              expression(expression),
-              params(params) {}
-
-    bool is_member(idx_t local_id) const override {
-        const idx_t id = ids[local_id];
-        if (params.sel && !params.sel->is_member(id)) {
-            return false;
+std::vector<const IndexHNSWSegmentedFlat::Segment*> IndexHNSWSegmentedFlat::
+        make_label_table(const Segments& segments) {
+    std::vector<const Segment*> table;
+    for (const auto& segment : segments) {
+        if (segment->label >= dense_label_limit_) {
+            break;
         }
-        const auto& labels = point_labels[id];
-        if (expression) {
-            return expression->matches(labels);
-        }
-        switch (params.mode) {
-            case HNSWSegmentFilterMode::Any:
-                return true;
-            case HNSWSegmentFilterMode::All:
-                return std::includes(
-                        labels.begin(),
-                        labels.end(),
-                        query.begin(),
-                        query.end());
-            case HNSWSegmentFilterMode::Equal:
-                return labels == query;
-        }
-        return false;
+        table.resize(static_cast<size_t>(segment->label) + 1, nullptr);
+        table[segment->label] = segment.get();
     }
-};
+    return table;
+}
+
+const IndexHNSWSegmentedFlat::Segment* IndexHNSWSegmentedFlat::find_segment(
+        Label label) const {
+    if (label < segments_by_label_.size()) {
+        return segments_by_label_[label];
+    }
+    if (label < dense_label_limit_) {
+        return nullptr;
+    }
+    const auto it = std::lower_bound(
+            segments_.begin(),
+            segments_.end(),
+            label,
+            [](const auto& segment, Label value) {
+                return segment->label < value;
+            });
+    return it != segments_.end() && (*it)->label == label ? it->get() : nullptr;
+}
+
+std::span<const Label> IndexHNSWSegmentedFlat::labels_at(idx_t id) const {
+    return std::span(point_labels_)
+            .subspan(
+                    point_offsets_[id],
+                    point_offsets_[id + 1] - point_offsets_[id]);
+}
+
+void IndexHNSWSegmentedFlat::rebuild_memberships() {
+    segments_by_label_ = make_label_table(segments_);
+    point_offsets_.assign(static_cast<size_t>(ntotal) + 1, 0);
+    for (const auto& segment : segments_) {
+        for (idx_t id : segment->ids) {
+            ++point_offsets_[id + 1];
+        }
+    }
+    std::partial_sum(
+            point_offsets_.begin(),
+            point_offsets_.end(),
+            point_offsets_.begin());
+    point_labels_.resize(point_offsets_.back());
+    point_local_ids_.resize(point_offsets_.back());
+    auto cursor = point_offsets_;
+    for (const auto& segment : segments_) {
+        for (size_t local = 0; local < segment->ids.size(); ++local) {
+            const size_t slot = cursor[segment->ids[local]]++;
+            point_labels_[slot] = segment->label;
+            point_local_ids_[slot] = local;
+        }
+    }
+    label_set_order_.clear();
+    for (idx_t id = 0; id < ntotal; ++id) {
+        if (point_offsets_[id] != point_offsets_[id + 1]) {
+            label_set_order_.push_back(id);
+        }
+    }
+    std::ranges::sort(label_set_order_, labels_less, [&](idx_t id) {
+        return labels_at(id);
+    });
+}
 
 IndexHNSWSegmentedFlat::IndexHNSWSegmentedFlat(
         idx_t d,
@@ -294,46 +335,111 @@ void IndexHNSWSegmentedFlat::add_with_labels(
     FAISS_THROW_IF_NOT(
             static_cast<size_t>(new_size) <=
             std::numeric_limits<size_t>::max() / storage_.code_size);
-    auto normalized = labels;
-    std::map<Label, std::vector<idx_t>> additions;
+    struct Addition {
+        idx_t id;
+        size_t membership;
+    };
+    std::vector<std::vector<Addition>> dense_additions;
+    std::vector<std::pair<Label, Addition>> sparse_additions;
+    std::vector<Label> new_labels;
+    std::vector<size_t> new_offsets;
+    new_offsets.reserve(n);
+    LabelSet normalized;
     for (idx_t i = 0; i < n; ++i) {
-        normalize(normalized[i]);
-        for (Label label : normalized[i]) {
-            additions[label].push_back(old_size + i);
+        normalized = labels[i];
+        normalize(normalized);
+        for (Label label : normalized) {
+            const Addition addition{old_size + i, new_labels.size()};
+            if (label < dense_label_limit_) {
+                if (label >= dense_additions.size()) {
+                    dense_additions.resize(static_cast<size_t>(label) + 1);
+                }
+                dense_additions[label].push_back(addition);
+            } else {
+                sparse_additions.emplace_back(label, addition);
+            }
+            new_labels.push_back(label);
         }
+        new_offsets.push_back(point_labels_.size() + new_labels.size());
     }
-    levels_.reserve(new_size);
-    point_labels_.reserve(new_size);
+    std::stable_sort(
+            sparse_additions.begin(),
+            sparse_additions.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    // Stage the modified graphs. Reverse-edge pruning may modify previously
-    // inserted points, so truncating adjacency alone cannot roll back a build.
+    std::vector<HNSW::storage_idx_t> merged_order;
+    if (!new_labels.empty()) {
+        const auto new_labels_at = [&](idx_t id) -> std::span<const Label> {
+            if (id < old_size) {
+                return labels_at(id);
+            }
+            const size_t i = id - old_size;
+            const size_t lo =
+                    i == 0 ? point_labels_.size() : new_offsets[i - 1];
+            return std::span(new_labels)
+                    .subspan(lo - point_labels_.size(), new_offsets[i] - lo);
+        };
+        std::vector<HNSW::storage_idx_t> new_order;
+        for (idx_t id = old_size; id < new_size; ++id) {
+            if (!new_labels_at(id).empty()) {
+                new_order.push_back(id);
+            }
+        }
+        std::ranges::sort(new_order, labels_less, new_labels_at);
+        merged_order.reserve(label_set_order_.size() + new_order.size());
+        std::ranges::merge(
+                label_set_order_,
+                new_order,
+                std::back_inserter(merged_order),
+                labels_less,
+                new_labels_at,
+                new_labels_at);
+    }
+
+    levels_.reserve(new_size);
+    point_offsets_.reserve(static_cast<size_t>(new_size) + 1);
+    point_labels_.reserve(point_labels_.size() + new_labels.size());
+    point_local_ids_.reserve(point_labels_.size() + new_labels.size());
+
+    // Stage touched graphs because adding a vertex may rewrite earlier edges.
+    // Segment payloads are immutable after publication, so clones and
+    // untouched labels can share them without copying adjacency lists.
     const auto previous_rng = level_sampler_.rng;
-    std::map<Label, Segment> staged;
+    Segments staged;
+    Segments merged;
+    std::vector<const Segment*> label_table;
     std::vector<int> new_levels;
+    std::vector<HNSW::storage_idx_t> new_local_ids(new_labels.size());
     new_levels.reserve(n);
     try {
         for (idx_t i = 0; i < n; ++i) {
             new_levels.push_back(level_sampler_.random_level());
         }
         storage_.add(n, x);
-        for (const auto& [label, ids] : additions) {
-            auto existing = segments_.find(label);
-            Segment& segment = existing == segments_.end()
-                    ? staged.try_emplace(label, M_).first->second
-                    : staged.try_emplace(label, existing->second).first->second;
-            const size_t n0 = segment.ids.size();
-            segment.ids.insert(segment.ids.end(), ids.begin(), ids.end());
-            auto& graph = segment.graph;
+
+        const auto build_segment = [&](Label label,
+                                       const auto& additions,
+                                       const auto& get_addition) {
+            const Segment* existing = find_segment(label);
+            auto segment = existing ? std::make_shared<Segment>(*existing)
+                                    : std::make_shared<Segment>(label, M_);
+            const size_t n0 = segment->ids.size();
+            auto& graph = segment->graph;
             graph.is_similarity = is_similarity_metric(metric_type);
             graph.efConstruction = efConstruction;
-            for (idx_t id : ids) {
-                // Faiss stores one plus the maximum 0-based layer.
+            segment->ids.reserve(n0 + additions.size());
+            graph.levels.reserve(n0 + additions.size());
+            for (const auto& element : additions) {
+                const auto& [id, membership] = get_addition(element);
+                new_local_ids[membership] = segment->ids.size();
+                segment->ids.push_back(id);
+                // Reuse the same height in every label graph for this point.
                 graph.levels.push_back(new_levels[id - old_size] + 1);
             }
             hnsw_add_vertices_deterministic(
                     graph,
                     n0,
-                    ids.size(),
+                    additions.size(),
                     d,
                     /*init_level0=*/true,
                     /*keep_max_size_level0=*/false,
@@ -343,13 +449,53 @@ void IndexHNSWSegmentedFlat::add_with_labels(
                         return new OwnedSegmentDistanceComputer(
                                 std::unique_ptr<DistanceComputer>(
                                         storage_.get_distance_computer()),
-                                segment.ids);
+                                segment->ids);
                     },
                     [&](DistanceComputer& distance, HNSW::storage_idx_t id) {
                         distance.set_query(
-                                storage_.get_xb() + segment.ids[id] * d);
+                                storage_.get_xb() + segment->ids[id] * d);
                     });
+            staged.push_back(std::move(segment));
+        };
+
+        for (size_t label = 0; label < dense_additions.size(); ++label) {
+            if (!dense_additions[label].empty()) {
+                build_segment(
+                        label,
+                        dense_additions[label],
+                        [](const Addition& addition) -> const Addition& {
+                            return addition;
+                        });
+            }
         }
+        const auto sparse = std::span(sparse_additions);
+        for (size_t lo = 0; lo < sparse.size();) {
+            size_t hi = lo + 1;
+            while (hi < sparse.size() && sparse[hi].first == sparse[lo].first) {
+                ++hi;
+            }
+            build_segment(
+                    sparse[lo].first,
+                    sparse.subspan(lo, hi - lo),
+                    [](const auto& item) -> const Addition& {
+                        return item.second;
+                    });
+            lo = hi;
+        }
+
+        merged.reserve(segments_.size() + staged.size());
+        auto old = segments_.begin();
+        for (auto& updated : staged) {
+            while (old != segments_.end() && (*old)->label < updated->label) {
+                merged.push_back(*old++);
+            }
+            if (old != segments_.end() && (*old)->label == updated->label) {
+                ++old;
+            }
+            merged.push_back(std::move(updated));
+        }
+        merged.insert(merged.end(), old, segments_.end());
+        label_table = make_label_table(merged);
     } catch (...) {
         storage_.codes.resize(old_size * storage_.code_size);
         storage_.ntotal = old_size;
@@ -357,16 +503,73 @@ void IndexHNSWSegmentedFlat::add_with_labels(
         throw;
     }
 
-    for (const auto& [label, segment] : staged) {
-        segments_.erase(label);
-    }
-    segments_.merge(staged);
+    segments_.swap(merged);
+    segments_by_label_.swap(label_table);
     levels_.insert(levels_.end(), new_levels.begin(), new_levels.end());
-    for (auto& labels_for_point : normalized) {
-        point_labels_.push_back(std::move(labels_for_point));
+    point_offsets_.insert(
+            point_offsets_.end(), new_offsets.begin(), new_offsets.end());
+    point_labels_.insert(
+            point_labels_.end(), new_labels.begin(), new_labels.end());
+    point_local_ids_.insert(
+            point_local_ids_.end(), new_local_ids.begin(), new_local_ids.end());
+    if (!new_labels.empty()) {
+        label_set_order_.swap(merged_order);
     }
     ntotal = new_size;
 }
+
+namespace {
+
+using Vertex = HNSW::storage_idx_t;
+
+struct SearchNode {
+    Vertex id;
+    float distance;
+};
+
+struct SearchScratch {
+    std::vector<uint16_t> marks;
+    uint16_t generation = 0;
+    std::vector<SearchNode> frontier;
+    std::vector<SearchNode> best;
+    std::vector<SearchNode> carried;
+    std::vector<SearchNode> seeds;
+
+    void next_layer() {
+        // Reserve two more marks per layer for rejected and bridged IDs.
+        if (generation > std::numeric_limits<uint16_t>::max() - 5) {
+            std::fill(marks.begin(), marks.end(), 0);
+            generation = 1;
+        } else {
+            generation += 3;
+        }
+        frontier.clear();
+        best.clear();
+    }
+};
+
+template <class Better>
+void replace_worst(
+        std::vector<SearchNode>& heap,
+        SearchNode node,
+        Better better) {
+    size_t p = 0;
+    size_t child = 1;
+    while (child < heap.size()) {
+        if (child + 1 < heap.size() && better(heap[child], heap[child + 1])) {
+            ++child;
+        }
+        if (!better(node, heap[child])) {
+            break;
+        }
+        heap[p] = heap[child];
+        p = child;
+        child = 2 * p + 1;
+    }
+    heap[p] = node;
+}
+
+} // namespace
 
 template <class C>
 void IndexHNSWSegmentedFlat::search_segments(
@@ -379,91 +582,444 @@ void IndexHNSWSegmentedFlat::search_segments(
         idx_t k,
         float* distances,
         idx_t* labels) const {
-    using RH = HeapBlockResultHandler<C>;
-    size_t max_segment_size = 0;
-    for (const auto* segment : segments) {
-        max_segment_size = std::max(max_segment_size, segment->ids.size());
+    const bool accept_all = !params.sel &&
+            (expression ? expression->is_disjunction()
+                        : params.mode == HNSWSegmentFilterMode::Any);
+    const auto accepts = [&](Vertex id) {
+        if (params.sel && !params.sel->is_member(id)) {
+            return false;
+        }
+        if (expression) {
+            return expression->matches(labels_at(id));
+        }
+        if (params.mode == HNSWSegmentFilterMode::Any) {
+            return true;
+        }
+        const auto labels = labels_at(id);
+        return params.mode == HNSWSegmentFilterMode::Equal
+                ? std::ranges::equal(labels, query_labels)
+                : std::ranges::includes(labels, query_labels);
+    };
+
+    std::vector<Vertex> seed_ids;
+    bool exhaustive = false;
+    if (!expression && params.mode == HNSWSegmentFilterMode::Equal &&
+        !segments.empty()) {
+        const auto group = std::ranges::equal_range(
+                label_set_order_,
+                std::span<const Label>(query_labels),
+                labels_less,
+                [&](Vertex id) { return labels_at(id); });
+        // A small equality group is cheaper to score directly. Larger
+        // groups provide uniformly spaced, already-matching graph starts.
+        const size_t cutoff = std::clamp<size_t>(
+                4 * static_cast<size_t>(params.efSearch), 128, 2048);
+        exhaustive = group.size() <= std::max<size_t>(k, cutoff);
+        if (exhaustive) {
+            for (Vertex id : group) {
+                if (!params.sel || params.sel->is_member(id)) {
+                    seed_ids.push_back(id);
+                }
+            }
+        } else {
+            const size_t count = std::min<size_t>(group.size(), 16);
+            for (size_t i = 0; i < count; ++i) {
+                const Vertex id = group.begin()[i * group.size() / count];
+                if (!params.sel || params.sel->is_member(id)) {
+                    seed_ids.push_back(id);
+                }
+            }
+        }
     }
+    if (!exhaustive) {
+        for (const Segment* segment : segments) {
+            const Vertex id = segment->ids[segment->graph.entry_point];
+            if (accept_all || accepts(id)) {
+                seed_ids.push_back(id);
+            }
+            if (!accept_all &&
+                !(!expression && params.mode == HNSWSegmentFilterMode::Equal &&
+                  !seed_ids.empty())) {
+                // A strict filter can reject the graph entry or split the
+                // graph. Take a few matching starts from the label postings.
+                const size_t count = std::max<idx_t>(k, 8);
+                size_t found = 0;
+                for (idx_t point : segment->ids) {
+                    if (point != id && accepts(point)) {
+                        seed_ids.push_back(point);
+                        if (++found == count) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::sort(seed_ids.begin(), seed_ids.end());
+        seed_ids.erase(
+                std::unique(seed_ids.begin(), seed_ids.end()), seed_ids.end());
+    }
+    if (seed_ids.empty()) {
+        std::fill_n(distances, n * k, C::neutral());
+        std::fill_n(labels, n * k, -1);
+        return;
+    }
+    if (!exhaustive) {
+        std::sort(seed_ids.begin(), seed_ids.end(), [&](Vertex a, Vertex b) {
+            return levels_[a] != levels_[b] ? levels_[a] > levels_[b] : a < b;
+        });
+    }
+    const int max_level = exhaustive ? 0 : levels_[seed_ids.front()];
+    const size_t beam = std::min<size_t>(segments.size(), 8);
+    const size_t ef = std::min<idx_t>(
+            ntotal, exhaustive ? k : std::max<idx_t>(params.efSearch, k));
+    const int* const neighbor_counts =
+            level_sampler_.cum_nneighbor_per_level.data();
+
+    // Small OR expressions avoid allocating a table. Large expressions use a
+    // direct lookup for their dense labels and sorted lookup for sparse labels.
+    std::vector<const Segment*> active;
+    auto sparse_begin = segments.end();
+    if (segments.size() > 2) {
+        sparse_begin = std::lower_bound(
+                segments.begin(),
+                segments.end(),
+                dense_label_limit_,
+                [](const Segment* segment, size_t limit) {
+                    return segment->label < limit;
+                });
+        if (sparse_begin != segments.begin()) {
+            active.resize(
+                    static_cast<size_t>((*std::prev(sparse_begin))->label) + 1);
+            for (auto it = segments.begin(); it != sparse_begin; ++it) {
+                active[(*it)->label] = *it;
+            }
+        }
+    }
+    const auto active_segment = [&](Label label) -> const Segment* {
+        if (label < active.size()) {
+            return active[label];
+        }
+        if (label < dense_label_limit_) {
+            return nullptr;
+        }
+        const auto it = std::lower_bound(
+                sparse_begin,
+                segments.end(),
+                label,
+                [](const Segment* segment, Label value) {
+                    return segment->label < value;
+                });
+        return it != segments.end() && (*it)->label == label ? *it : nullptr;
+    };
+
+    // C compares worst first (larger distance or smaller similarity).
+    const auto better = [](const SearchNode& a, const SearchNode& b) {
+        return C::cmp2(b.distance, a.distance, b.id, a.id);
+    };
+    const auto worse = [&](const SearchNode& a, const SearchNode& b) {
+        return better(b, a);
+    };
 
     std::exception_ptr error;
     std::atomic<bool> failed{false};
-#pragma omp parallel if (n > 1)
-    {
-        std::unique_ptr<DistanceComputer> base;
-        std::vector<float> segment_distances;
-        std::vector<idx_t> segment_labels;
-        std::unordered_set<idx_t> seen;
+    const auto run_worker = [&](bool parallel) {
+        thread_local SearchScratch scratch;
+        std::unique_ptr<DistanceComputer> distance;
         HNSWStats stats;
         try {
-            base.reset(storage_.get_distance_computer());
-            const size_t size = std::min<size_t>(k, max_segment_size);
-            segment_distances.resize(size);
-            segment_labels.resize(size);
+            distance.reset(storage_.get_distance_computer());
+            if (!exhaustive &&
+                scratch.marks.size() < static_cast<size_t>(ntotal)) {
+                scratch.marks.resize(ntotal, 0);
+            }
+            scratch.frontier.reserve(ef);
+            scratch.best.reserve(ef);
+            scratch.carried.reserve(beam);
+            scratch.seeds.resize(seed_ids.size());
         } catch (...) {
             omp_capture_exception(error, [&] { failed = true; });
         }
 
-#pragma omp for schedule(guided)
-        for (idx_t i = 0; i < n; ++i) {
-            if (failed.load(std::memory_order_relaxed)) {
-                continue;
+        const auto search_one = [&]<bool Strict, size_t FewSegments>(
+                                        idx_t query) {
+            distance->set_query(x + query * d);
+            size_t s = 0;
+            if (exhaustive) {
+                for (; s + 4 <= seed_ids.size(); s += 4) {
+                    const Vertex a = seed_ids[s], b = seed_ids[s + 1];
+                    const Vertex c = seed_ids[s + 2], d = seed_ids[s + 3];
+                    float d0, d1, d2, d3;
+                    distance->distances_batch_4(a, b, c, d, d0, d1, d2, d3);
+                    scratch.seeds[s] = {a, d0};
+                    scratch.seeds[s + 1] = {b, d1};
+                    scratch.seeds[s + 2] = {c, d2};
+                    scratch.seeds[s + 3] = {d, d3};
+                }
             }
-            try {
-                float* out_distances = distances + i * k;
-                idx_t* out_labels = labels + i * k;
-                heap_heapify<C>(k, out_distances, out_labels);
-                HeapResultHandler<C> merged(k, out_distances, out_labels);
-                seen.clear();
-                base->set_query(x + i * d);
-                for (const Segment* segment : segments) {
-                    const size_t size = segment->ids.size();
-                    const size_t segment_k = std::min<size_t>(k, size);
-                    RH local_heap(
-                            1,
-                            segment_distances.data(),
-                            segment_labels.data(),
-                            segment_k);
-                    typename RH::SingleResultHandler local(local_heap);
-                    local.begin(0);
-                    auto& visited = VisitedTable::get_reusable(
-                            size, segment->graph.use_visited_hashset);
-                    SegmentDistanceComputer distance(*base, segment->ids);
-                    SegmentSelector selector(
-                            segment->ids,
-                            point_labels_,
-                            query_labels,
-                            expression,
-                            params);
-                    SearchParametersHNSW graph_params = params;
-                    graph_params.efSearch =
-                            std::min<size_t>(params.efSearch, size);
-                    if (expression ||
-                        params.mode != HNSWSegmentFilterMode::Any ||
-                        params.sel) {
-                        graph_params.sel = &selector;
+            for (; s < seed_ids.size(); ++s) {
+                const Vertex id = seed_ids[s];
+                scratch.seeds[s] = {id, (*distance)(id)};
+            }
+            stats.ndis += seed_ids.size();
+            scratch.carried.clear();
+            size_t next_seed = 0;
+            auto& frontier = scratch.frontier;
+            auto& best = scratch.best;
+            for (int level = max_level; level >= 0; --level) {
+                scratch.next_layer();
+                const size_t width = level == 0 ? ef : std::min(ef, beam);
+                const auto add = [&](SearchNode node, bool seed) {
+                    const bool competitive =
+                            best.size() < width || better(node, best.front());
+                    if (competitive) {
+                        if (best.size() < width) {
+                            best.push_back(node);
+                            std::push_heap(best.begin(), best.end(), better);
+                        } else {
+                            replace_worst(best, node, better);
+                        }
                     }
-                    // Default HNSW traversal uses only the graph and the
-                    // distance computer. The IndexHNSW* is for specialized
-                    // graphs.
-                    stats.combine(segment->graph.search(
-                            distance, nullptr, local, visited, &graph_params));
-
-                    for (size_t j = 0; j < segment_k; ++j) {
-                        if (segment_labels[j] < 0) {
-                            continue;
-                        }
-                        const idx_t id = segment->ids[segment_labels[j]];
-                        if (segments.size() == 1 || seen.insert(id).second) {
-                            merged.add_result(segment_distances[j], id);
-                        }
+                    // Put every eligible entry into the shared frontier.
+                    if (!exhaustive && (seed || competitive)) {
+                        frontier.push_back(node);
+                        std::push_heap(frontier.begin(), frontier.end(), worse);
+                    }
+                };
+                const auto add_seed = [&](SearchNode node) {
+                    if (exhaustive) {
+                        add(node, false);
+                    } else if (scratch.marks[node.id] != scratch.generation) {
+                        scratch.marks[node.id] = scratch.generation;
+                        add(node, true);
+                    }
+                };
+                for (const auto node : scratch.carried) {
+                    add_seed(node);
+                }
+                if (level == 0) {
+                    // Preserve access to components from every label, even if
+                    // their entry was not among the best upper-layer routes.
+                    for (const auto node : scratch.seeds) {
+                        add_seed(node);
+                    }
+                } else {
+                    while (next_seed < scratch.seeds.size() &&
+                           levels_[scratch.seeds[next_seed].id] >= level) {
+                        add_seed(scratch.seeds[next_seed++]);
                     }
                 }
-                heap_reorder<C>(k, out_distances, out_labels);
+
+                constexpr size_t two_hop_limit = 16;
+                constexpr size_t three_hop_limit = 32;
+                const uint16_t visited = scratch.generation;
+                const uint16_t rejected = visited + 1;
+                const uint16_t bridged = visited + 2;
+                size_t steps = 0;
+                const size_t step_limit = std::max(width, frontier.size());
+                while (!frontier.empty()) {
+                    const auto current = frontier.front();
+                    if (params.check_relative_distance
+                                ? (best.size() == width &&
+                                   better(best.front(), current))
+                                : steps == step_limit) {
+                        break;
+                    }
+                    std::pop_heap(frontier.begin(), frontier.end(), worse);
+                    frontier.pop_back();
+                    ++steps;
+                    Vertex pending[4];
+                    int count = 0;
+                    size_t admitted = 0;
+                    Vertex bridges[three_hop_limit];
+                    size_t bridge_count = 0;
+                    const auto visit = [&](Vertex id, size_t bridge_limit) {
+                        auto& mark = scratch.marks[id];
+                        if constexpr (Strict) {
+                            if (mark < visited) {
+                                mark = accepts(id) ? visited : rejected;
+                                if (mark != visited) {
+                                    if (bridge_count < bridge_limit) {
+                                        bridges[bridge_count++] = id;
+                                        mark = bridged;
+                                    }
+                                    return;
+                                }
+                            } else {
+                                if (mark == rejected &&
+                                    bridge_count < bridge_limit) {
+                                    bridges[bridge_count++] = id;
+                                    mark = bridged;
+                                }
+                                return;
+                            }
+                        } else {
+                            if (mark == visited) {
+                                return;
+                            }
+                            mark = visited;
+                        }
+
+                        ++admitted;
+                        pending[count++] = id;
+                        if (count == 4) {
+                            float d0, d1, d2, d3;
+                            distance->distances_batch_4(
+                                    pending[0],
+                                    pending[1],
+                                    pending[2],
+                                    pending[3],
+                                    d0,
+                                    d1,
+                                    d2,
+                                    d3);
+                            add({pending[0], d0}, false);
+                            add({pending[1], d1}, false);
+                            add({pending[2], d2}, false);
+                            add({pending[3], d3}, false);
+                            stats.ndis += 4;
+                            count = 0;
+                        }
+                    };
+                    const auto expand = [&](Vertex point, size_t bridge_limit) {
+                        const size_t begin = point_offsets_[point];
+                        const size_t end = point_offsets_[point + 1];
+                        for (size_t slot = begin; slot < end; ++slot) {
+                            const Label label = point_labels_[slot];
+                            const Segment* segment;
+                            if constexpr (FewSegments == 1) {
+                                segment = label == segments[0]->label
+                                        ? segments[0]
+                                        : nullptr;
+                            } else if constexpr (FewSegments == 2) {
+                                segment = label == segments[0]->label
+                                        ? segments[0]
+                                        : label == segments[1]->label
+                                        ? segments[1]
+                                        : nullptr;
+                            } else {
+                                segment = active_segment(label);
+                            }
+                            if (!segment) {
+                                continue;
+                            }
+                            const auto& graph = segment->graph;
+                            const size_t offset =
+                                    graph.offsets[point_local_ids_[slot]];
+                            const auto* edges = graph.neighbors.data() + offset;
+                            const auto* ids = segment->ids.data();
+                            for (int e = neighbor_counts[level];
+                                 e < neighbor_counts[level + 1];
+                                 ++e) {
+                                const Vertex local = edges[e];
+                                if (local < 0) {
+                                    break;
+                                }
+                                visit(ids[local], bridge_limit);
+                            }
+                            if constexpr (FewSegments == 1) {
+                                break;
+                            }
+                        }
+                    };
+                    expand(current.id,
+                           Strict && level == 0 ? two_hop_limit : 0);
+                    if constexpr (Strict) {
+                        // In a sparse induced graph, inspect rejected
+                        // neighbors as bridges without scoring or queuing
+                        // them. Each rejected node is expanded at most once.
+                        size_t used = 0;
+                        if (admitted < 4) {
+                            const size_t direct_count = bridge_count;
+                            for (; used < direct_count; ++used) {
+                                expand(bridges[used],
+                                       admitted < 4 ? three_hop_limit : 0);
+                            }
+                            if (admitted < 4) {
+                                for (; used < bridge_count; ++used) {
+                                    expand(bridges[used], 0);
+                                }
+                            }
+                            stats.nhops += used;
+                        }
+                        for (; used < bridge_count; ++used) {
+                            scratch.marks[bridges[used]] = rejected;
+                        }
+                    }
+                    for (int i = 0; i < count; ++i) {
+                        add({pending[i], (*distance)(pending[i])}, false);
+                    }
+                    stats.ndis += count;
+
+                    // The current worst retained distance only improves. Lazy
+                    // eviction keeps the fast binary heap bounded without an
+                    // indexed queue or a linear minimum scan on each pop.
+                    if (params.bounded_queue &&
+                        frontier.size() > 2 * width + seed_ids.size()) {
+                        std::erase_if(frontier, [&](const SearchNode& node) {
+                            return better(best.front(), node);
+                        });
+                        std::make_heap(frontier.begin(), frontier.end(), worse);
+                    }
+                }
+                stats.nhops += steps;
+                if (level > 0) {
+                    scratch.carried.assign(best.begin(), best.end());
+                }
+            }
+            ++stats.n1;
+            stats.n2 += frontier.empty();
+
+            const size_t size = std::min<size_t>(k, best.size());
+            std::partial_sort(
+                    best.begin(), best.begin() + size, best.end(), better);
+            float* out_distances = distances + query * k;
+            idx_t* out_labels = labels + query * k;
+            for (size_t i = 0; i < size; ++i) {
+                out_distances[i] = best[i].distance;
+                out_labels[i] = best[i].id;
+            }
+            std::fill(out_distances + size, out_distances + k, C::neutral());
+            std::fill(out_labels + size, out_labels + k, -1);
+        };
+
+        const auto run = [&](idx_t i) {
+            if (failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+            try {
+                const auto run = [&]<bool Strict>() {
+                    if (segments.size() == 1) {
+                        search_one.template operator()<Strict, 1>(i);
+                    } else if (segments.size() == 2) {
+                        search_one.template operator()<Strict, 2>(i);
+                    } else {
+                        search_one.template operator()<Strict, 0>(i);
+                    }
+                };
+                if (accept_all) {
+                    run.template operator()<false>();
+                } else {
+                    run.template operator()<true>();
+                }
             } catch (...) {
                 omp_capture_exception(error, [&] { failed = true; });
             }
+        };
+        if (parallel) {
+#pragma omp for schedule(guided)
+            for (idx_t i = 0; i < n; ++i) {
+                run(i);
+            }
+        } else {
+            run(0);
         }
         hnsw_stats.combine_atomic(stats);
+    };
+    if (n == 1) {
+        run_worker(false);
+    } else {
+#pragma omp parallel
+        run_worker(true);
     }
     if (error) {
         std::rethrow_exception(error);
@@ -501,11 +1057,11 @@ void IndexHNSWSegmentedFlat::search(
         expression.emplace(
                 FilterExpression::Parser{filter->filter_expression}.parse());
         const auto size_of = [&](Label label) -> size_t {
-            auto it = segments_.find(label);
-            return it == segments_.end() ? 0 : it->second.ids.size();
+            const auto* segment = find_segment(label);
+            return segment ? segment->ids.size() : 0;
         };
         for (Label label : expression->navigation_labels(size_of)) {
-            selected.push_back(&segments_.at(label));
+            selected.push_back(find_segment(label));
         }
     } else {
         FAISS_THROW_IF_NOT(
@@ -519,15 +1075,14 @@ void IndexHNSWSegmentedFlat::search(
 
         const bool require_all = filter->mode != HNSWSegmentFilterMode::Any;
         for (Label label : query_labels) {
-            auto it = segments_.find(label);
-            if (it == segments_.end()) {
+            const auto* segment = find_segment(label);
+            if (!segment) {
                 if (require_all) {
                     selected.clear();
                     break;
                 }
                 continue;
             }
-            const Segment* segment = &it->second;
             if (!require_all || selected.empty()) {
                 selected.push_back(segment);
             } else if (segment->ids.size() < selected.front()->ids.size()) {
@@ -578,22 +1133,22 @@ std::vector<idx_t> IndexHNSWSegmentedFlat::neighbors(
     if (level < 0 || level > point_level(id)) {
         return {};
     }
-    auto it = segments_.find(label);
-    if (it == segments_.end()) {
-        return {};
-    }
-    const Segment& segment = it->second;
-    auto local = std::lower_bound(segment.ids.begin(), segment.ids.end(), id);
-    if (local == segment.ids.end() || *local != id) {
+    const auto* segment = find_segment(label);
+    const auto labels = labels_at(id);
+    const auto slot = std::lower_bound(labels.begin(), labels.end(), label);
+    if (!segment || slot == labels.end() || *slot != label) {
         return {};
     }
 
     size_t begin, end;
-    segment.graph.neighbor_range(
-            local - segment.ids.begin(), level, &begin, &end);
+    segment->graph.neighbor_range(
+            point_local_ids_[point_offsets_[id] + (slot - labels.begin())],
+            level,
+            &begin,
+            &end);
     std::vector<idx_t> result;
-    for (size_t i = begin; i < end && segment.graph.neighbors[i] >= 0; ++i) {
-        result.push_back(segment.ids[segment.graph.neighbors[i]]);
+    for (size_t i = begin; i < end && segment->graph.neighbors[i] >= 0; ++i) {
+        result.push_back(segment->ids[segment->graph.neighbors[i]]);
     }
     return result;
 }
@@ -602,7 +1157,11 @@ void IndexHNSWSegmentedFlat::reset() {
     storage_.reset();
     level_sampler_.rng = RandomGenerator(12345);
     levels_.clear();
+    point_offsets_.resize(1);
     point_labels_.clear();
+    point_local_ids_.clear();
+    label_set_order_.clear();
+    segments_by_label_.clear();
     segments_.clear();
     ntotal = 0;
 }

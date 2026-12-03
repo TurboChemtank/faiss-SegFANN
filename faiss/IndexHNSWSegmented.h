@@ -6,8 +6,8 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,7 +56,7 @@ struct IndexHNSWSegmentedFlat : Index {
             const std::vector<std::vector<HNSWSegmentLabel>>& labels);
 
     /// Without a segment filter, search the shared flat store exactly.
-    /// With a filter, efSearch applies to each selected segment.
+    /// With a filter, efSearch is shared by all selected segments.
     void search(
             idx_t n,
             const float* x,
@@ -77,20 +77,35 @@ struct IndexHNSWSegmentedFlat : Index {
 
    private:
     struct FilterExpression;
-    struct SegmentSelector;
-
     struct Segment {
-        explicit Segment(int M) : graph(M) {}
+        Segment(HNSWSegmentLabel label, int M) : label(label), graph(M) {}
+        HNSWSegmentLabel label;
         HNSW graph;
         std::vector<idx_t> ids;
     };
+
+    // Index common compact label IDs directly, with a sorted vector for
+    // sparse or very large IDs accepted by the existing API.
+    static constexpr size_t dense_label_limit_ = 1 << 16;
+    using Segments = std::vector<std::shared_ptr<const Segment>>;
+    static std::vector<const Segment*> make_label_table(
+            const Segments& segments);
+    const Segment* find_segment(HNSWSegmentLabel label) const;
+    std::span<const HNSWSegmentLabel> labels_at(idx_t id) const;
+    void rebuild_memberships();
 
     int M_;
     IndexFlat storage_;
     HNSW level_sampler_;
     std::vector<int> levels_;
-    std::vector<std::vector<HNSWSegmentLabel>> point_labels_;
-    std::map<HNSWSegmentLabel, Segment> segments_;
+    std::vector<size_t> point_offsets_{0};
+    std::vector<HNSWSegmentLabel> point_labels_;
+    std::vector<HNSW::storage_idx_t> point_local_ids_;
+    // Nonempty label sets in lexicographic order, used for exact-equality
+    // candidate lookup. Derived from the existing on-disk segments.
+    std::vector<HNSW::storage_idx_t> label_set_order_;
+    Segments segments_;
+    std::vector<const Segment*> segments_by_label_;
 
     template <class C>
     void search_segments(

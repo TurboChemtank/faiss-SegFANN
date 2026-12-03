@@ -6,11 +6,11 @@ Faiss-SegFANN adds label-segmented HNSW to the Faiss C++ CPU library. It targets
 
 | Filter mode | Graph search | Result eligibility |
 | --- | --- | --- |
-| `Any` (OR) | Search each requested label graph and merge their results | Contains at least one requested label, with global IDs deduplicated |
+| `Any` (OR) | Seed one traversal from the requested label entries and expand all matching adjacency segments | Contains at least one requested label, with global IDs deduplicated |
 | `All` (AND) | Search the smallest requested label graph | Contains every requested label |
-| `Equal` | Search the smallest requested label graph | Has exactly the requested label set |
+| `Equal` | Score small equality groups directly and use a single graph traversal for larger groups | Has exactly the requested label set |
 
-`efSearch` applies to each searched label graph. Filtered queries can also use a Faiss `IDSelector` over global IDs. A call without segmented search parameters uses exact flat search. The segmented index is available through the C++ CPU API.
+`efSearch` is shared across selected labels. The frontier and visited marks use global IDs. Only matching candidates enter the frontier. Restrictive filters can inspect a limited number of rejected vertices as bridges without scoring or queuing them. Filtered queries can also use a Faiss `IDSelector` over global IDs. A call without segmented search parameters uses exact flat search. The segmented index is available through the C++ CPU API.
 
 ## Build
 
@@ -66,9 +66,7 @@ The index supports incremental labeled additions, `clone_index`, and persistence
 
 ## Benchmarks
 
-The search rerun covers YFCC, LAION1M, arXiv, TripClick, YouTube Audio, and YouTube Video. Faiss-SegFANN reused its existing indexes and ran with 16 threads. OR and AND use `filter_expression`, and EQUAL checks exact label-set equality. The comparison uses the previously measured NaviX curves, including per-query bitmap composition and expansion. The [rerun report](docs/benchmarks/expression/README.md) includes 240 new search measurements and 282 NaviX baseline points. The [original matched-budget report](docs/benchmarks/README.md) records construction time and graph degree.
-
-![Recall versus throughput for the Faiss-SegFANN rerun and NaviX baseline across five datasets](docs/benchmarks/expression/faiss_segfann_vs_navix.png)
+The [implementation report](SEGMENTED_HNSW_REPORT.md#9-六数据集基准及结果) compares unified and per-label search on six shared indexes. See the [six-dataset plot](docs/benchmarks/unified/all_datasets.png) and [raw measurements](benchmark-results/). The [matched-budget report](docs/benchmarks/README.md) records the historical NaviX comparison.
 
 ## License
 

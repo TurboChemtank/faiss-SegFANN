@@ -2687,34 +2687,32 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
         size_t count;
         READ1(count);
         FAISS_CHECK_DESERIALIZATION_LOOP_LIMIT(count, "IHsF segment count");
-        segmented->point_labels_.resize(segmented->ntotal);
         for (size_t i = 0; i < count; ++i) {
             HNSWSegmentLabel label;
             READ1(label);
             FAISS_THROW_IF_NOT(
                     segmented->segments_.empty() ||
-                    label > segmented->segments_.rbegin()->first);
-            auto& segment = segmented->segments_.try_emplace(label, M).first->second;
-            READVECTOR(segment.ids);
-            auto& graph = segment.graph;
+                    label > segmented->segments_.back()->label);
+            auto segment = std::make_shared<IndexHNSWSegmentedFlat::Segment>(label, M);
+            READVECTOR(segment->ids);
+            auto& graph = segment->graph;
             read_HNSW(graph, &copying_reader);
             graph.is_similarity = is_similarity_metric(segmented->metric_type);
 
             FAISS_THROW_IF_NOT(
-                    !segment.ids.empty() &&
-                    segment.ids.size() <= static_cast<size_t>(segmented->ntotal) &&
-                    graph.levels.size() == segment.ids.size() &&
+                    !segment->ids.empty() &&
+                    segment->ids.size() <= static_cast<size_t>(segmented->ntotal) &&
+                    graph.levels.size() == segment->ids.size() &&
                     graph.cum_nneighbor_per_level == sampler.cum_nneighbor_per_level &&
                     graph.max_level >= 0 && graph.entry_point >= 0 &&
                     graph.levels[graph.entry_point] == graph.max_level + 1);
-            for (size_t node = 0; node < segment.ids.size(); ++node) {
-                const idx_t id = segment.ids[node];
+            for (size_t node = 0; node < segment->ids.size(); ++node) {
+                const idx_t id = segment->ids[node];
                 FAISS_THROW_IF_NOT(
                         id >= 0 && id < segmented->ntotal &&
-                        (node == 0 || id > segment.ids[node - 1]) &&
+                        (node == 0 || id > segment->ids[node - 1]) &&
                         graph.levels[node] == segmented->levels_[id] + 1 &&
                         graph.levels[node] <= graph.max_level + 1);
-                segmented->point_labels_[id].push_back(label);
 
                 for (int level = 0; level < graph.levels[node]; ++level) {
                     size_t begin, end;
@@ -2726,7 +2724,9 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
                     }
                 }
             }
+            segmented->segments_.push_back(std::move(segment));
         }
+        segmented->rebuild_memberships();
         idx = std::move(segmented);
     } else if (
             h == fourcc("IHNf") || h == fourcc("IHNp") || h == fourcc("IHNs") ||
