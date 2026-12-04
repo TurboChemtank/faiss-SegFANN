@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <queue>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -223,6 +224,15 @@ struct HNSW {
             VisitedTable& vt,
             std::vector<std::pair<storage_idx_t, int>>& pt_reverse_edges,
             bool keep_max_size_level0 = false);
+
+    /// Find outgoing neighbors for a query vector that belongs to another
+    /// graph. Each layer has max_neighbors output slots padded with -1.
+    void find_external_neighbors(
+            DistanceComputer& qdis,
+            int query_level,
+            int max_neighbors,
+            VisitedTable& vt,
+            std::span<storage_idx_t> links) const;
 
     /** Deterministic build, phase B: merge `incoming` into `node` and
      * re-prune in a total order (distance, ties by id) so the result is

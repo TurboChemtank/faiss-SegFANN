@@ -9,6 +9,7 @@
 #include <array>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 
@@ -277,6 +278,176 @@ TEST(HNSWSegmented, SearchAndRoundTrip) {
         loaded_graph->reset();
         EXPECT_EQ(loaded_graph->ntotal, 0);
         check(*loaded_graph, &params, {});
+    }
+}
+
+TEST(HNSWSegmented, RangeExactAndMixedFiltersSurviveRoundTrip) {
+    constexpr auto sparse = std::numeric_limits<HNSWSegmentLabel>::max();
+    const std::array cuts{10.0, 20.0};
+    const std::array values{-5.0, 9.75, 10.0, 19.5};
+    const std::array vectors{0.f, 1.f, 2.f, 3.f, 4.f, 5.f};
+    IndexHNSWSegmentedFlat index(1, 4);
+    EXPECT_THROW(index.configure_range(std::array{10.0, 10.0}), FaissException);
+    index.configure_range(cuts);
+    index.add_with_range(
+            4, vectors.data(), values, {{7}, {7, sparse}, {9}, {7}});
+    index.add_with_labels(1, vectors.data() + 4, {{7}});
+    EXPECT_THROW(index.configure_range(cuts), FaissException);
+    EXPECT_THROW(
+            index.add_with_range(
+                    1,
+                    vectors.data(),
+                    std::array{std::numeric_limits<double>::quiet_NaN()}),
+            FaissException);
+    ASSERT_EQ(index.ntotal, 5);
+
+    SearchParametersHNSWSegmented params;
+    std::array<idx_t, 6> ids;
+    std::array<float, 6> distances;
+    const auto search = [&](const Index& candidate) {
+        candidate.search(
+                1,
+                vectors.data(),
+                ids.size(),
+                distances.data(),
+                ids.data(),
+                &params);
+    };
+    const auto check = [&](const Index& candidate,
+                           const char* expression,
+                           std::initializer_list<idx_t> expected) {
+        params.filter_expression = expression;
+        search(candidate);
+        std::vector<idx_t> padded(expected);
+        padded.resize(ids.size(), -1);
+        EXPECT_EQ(std::vector<idx_t>(ids.begin(), ids.end()), padded)
+                << expression;
+    };
+    hnsw_stats.reset();
+    check(index, "[10,10]", {2});
+    EXPECT_EQ(hnsw_stats.nhops, 0);
+    EXPECT_FLOAT_EQ(distances[0], 4.f);
+    check(index, "[-5,9.75]", {0, 1});
+    check(index, "[10,19.5]", {2, 3});
+    check(index, "(7 | 9) & [9.75,10]", {1, 2});
+    check(index, "4294967295 | [19.5,20]", {1, 3});
+    check(index, "[10,10], 7", {0, 1, 2, 3, 4});
+    check(index, "[20,30]", {});
+    IDSelectorRange selector(2, 4);
+    params.sel = &selector;
+    check(index, "[0,20] | 7", {2, 3});
+    params.sel = nullptr;
+    for (const char* invalid : {"[20,19]", "[10,]", "[nan,20]", "[0,inf]"}) {
+        params.filter_expression = invalid;
+        EXPECT_THROW(search(index), FaissException) << invalid;
+    }
+    params.filter_expression.clear();
+    params.labels = {7};
+    params.mode = Mode::Equal;
+    search(index);
+    EXPECT_EQ(ids, (std::array<idx_t, 6>{0, 3, 4, -1, -1, -1}));
+    params.labels.clear();
+
+    VectorIOWriter writer;
+    write_index(&index, &writer);
+    ZeroCopyIOReader reader(writer.data.data(), writer.data.size());
+    auto loaded = read_index_up(&reader);
+    auto& editable = dynamic_cast<IndexHNSWSegmentedFlat&>(*loaded);
+    check(editable, "[9.75,10]", {1, 2});
+    EXPECT_EQ(
+            editable.range_neighbors(2, 0, 0), index.range_neighbors(2, 0, 0));
+    EXPECT_TRUE(editable.range_neighbors(2, 0, 2).empty());
+    editable.add_with_range(1, vectors.data() + 5, std::array{20.0}, {{9}});
+    EXPECT_EQ(editable.range_neighbors(2, 0, 2), (std::vector<idx_t>{5}));
+    check(editable, "9 & [10,20]", {2, 5});
+    check(index, "[20,20]", {});
+
+    std::unique_ptr<Index> cloned(clone_index(&editable));
+    editable.reset();
+    check(*cloned, "[20,20]", {5});
+    check(editable, "[20,20]", {});
+    editable.add_with_range(1, vectors.data(), std::array{20.0});
+    check(editable, "[20,20]", {0});
+}
+
+TEST(HNSWSegmented, RangeUsesOneGraphSearchAndAdjacentLinksAtEveryLayer) {
+    constexpr int count = 1024;
+    constexpr int bucket_size = 256;
+    std::vector<float> vectors(count);
+    std::vector<double> values(count);
+    std::iota(vectors.begin(), vectors.end(), 0.f);
+    std::iota(values.begin(), values.end(), 0.);
+    std::vector<LabelSet> point_labels(count);
+    for (idx_t id = 0; id < count; id += 2) {
+        point_labels[id] = {1};
+    }
+    const std::array cuts{256., 512., 768.};
+    IndexHNSWSegmentedFlat index(1, 4);
+    index.configure_range(cuts, 2);
+    index.add_with_range(count, vectors.data(), values, point_labels);
+    size_t upper_cross_links = 0;
+    for (idx_t id = 0; id < count; ++id) {
+        const auto source = id / bucket_size;
+        for (int layer = 0; layer <= index.point_level(id); ++layer) {
+            for (idx_t target = 0; target <= cuts.size(); ++target) {
+                const auto neighbors = index.range_neighbors(id, layer, target);
+                if (target == source) {
+                    EXPECT_LE(neighbors.size(), layer == 0 ? 8 : 4);
+                } else if (target + 1 == source || target == source + 1) {
+                    EXPECT_LE(neighbors.size(), 2);
+                    if (layer == 0) {
+                        EXPECT_FALSE(neighbors.empty());
+                    } else {
+                        upper_cross_links += neighbors.size();
+                    }
+                } else {
+                    EXPECT_TRUE(neighbors.empty());
+                }
+                for (idx_t neighbor : neighbors) {
+                    EXPECT_EQ(neighbor / bucket_size, target);
+                    EXPECT_GE(index.point_level(neighbor), layer);
+                }
+            }
+        }
+    }
+    EXPECT_GT(upper_cross_links, 0);
+
+    const auto check = [&](const Index& candidate,
+                           const char* expression,
+                           float query,
+                           std::array<idx_t, 5> expected) {
+        SearchParametersHNSWSegmented params;
+        params.efSearch = 32;
+        params.filter_expression = expression;
+        std::array<idx_t, 5> ids;
+        std::array<float, 5> distances;
+        hnsw_stats.reset();
+        candidate.search(
+                1, &query, ids.size(), distances.data(), ids.data(), &params);
+        EXPECT_EQ(ids, expected);
+        EXPECT_EQ(hnsw_stats.n1, 1);
+        EXPECT_GT(hnsw_stats.nhops, 0);
+    };
+    check(index, "[100,850]", 510.2f, {510, 511, 509, 512, 508});
+    check(index, "[500,850]", 494.2f, {500, 501, 502, 503, 504});
+    check(index, "1 & [500,850]", 494.2f, {500, 502, 504, 506, 508});
+    IndexHNSWSegmentedFlat inner_product(1, 4, METRIC_INNER_PRODUCT);
+    inner_product.configure_range(cuts, 2);
+    inner_product.add_with_range(count, vectors.data(), values);
+    SearchParametersHNSWSegmented params;
+    params.efSearch = 32;
+    params.filter_expression = "[100,850]";
+    constexpr float query = 1.f;
+    std::array<idx_t, 5> ids;
+    std::array<float, 5> scores;
+    inner_product.search(
+            1, &query, ids.size(), scores.data(), ids.data(), &params);
+    EXPECT_EQ(ids.front(), 850);
+    EXPECT_TRUE(std::ranges::is_sorted(scores, std::greater<float>()));
+    for (size_t i = 0; i < ids.size(); ++i) {
+        EXPECT_GE(ids[i], 100);
+        EXPECT_LE(ids[i], 850);
+        EXPECT_FLOAT_EQ(scores[i], static_cast<float>(ids[i]));
     }
 }
 

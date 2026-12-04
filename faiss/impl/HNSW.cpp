@@ -430,7 +430,7 @@ void add_link_tpl(
  */
 template <typename VTType, class C>
 static void search_neighbors_to_add_fixVT(
-        HNSW& hnsw,
+        const HNSW& hnsw,
         DistanceComputer& qdis,
         std::priority_queue<HNSW::NodeDistCloserT<C>>& results,
         int entry_point,
@@ -559,7 +559,7 @@ static void search_neighbors_to_add_fixVT(
 /// the templated `search_neighbors_to_add_fixVT<VTType, C>`.
 template <class C>
 void search_neighbors_to_add_dispatch(
-        HNSW& hnsw,
+        const HNSW& hnsw,
         DistanceComputer& qdis,
         std::priority_queue<HNSW::NodeDistCloserT<C>>& results,
         int entry_point,
@@ -798,6 +798,44 @@ HNSWStats hnsw_detail::greedy_update_nearest(
 namespace {
 
 template <class C>
+void find_external_neighbors_impl(
+        const HNSW& hnsw,
+        DistanceComputer& distance,
+        int query_level,
+        int max_neighbors,
+        VisitedTable& visited,
+        std::span<HNSW::storage_idx_t> links) {
+    auto nearest = hnsw.entry_point;
+    float nearest_distance = distance(nearest);
+    int level = hnsw.max_level;
+    for (; level > query_level; --level) {
+        greedy_update_nearest_impl<C>(
+                hnsw, distance, level, nearest, nearest_distance);
+    }
+    for (; level >= 0; --level) {
+        std::priority_queue<HNSW::NodeDistCloserT<C>> candidates;
+        search_neighbors_to_add_dispatch<C>(
+                hnsw,
+                distance,
+                candidates,
+                nearest,
+                nearest_distance,
+                level,
+                visited,
+                false);
+        shrink_neighbor_list_inner<C>(distance, candidates, max_neighbors);
+        auto out = links.begin() + level * max_neighbors + candidates.size();
+        while (!candidates.empty()) {
+            const auto best = candidates.top();
+            *--out = best.id;
+            nearest = best.id;
+            nearest_distance = best.d;
+            candidates.pop();
+        }
+    }
+}
+
+template <class C>
 void compute_forward_links_impl(
         HNSW& hnsw,
         DistanceComputer& ptdis,
@@ -970,6 +1008,29 @@ void merge_reverse_links_impl(
 }
 
 } // namespace
+
+void HNSW::find_external_neighbors(
+        DistanceComputer& qdis,
+        int query_level,
+        int max_neighbors,
+        VisitedTable& vt,
+        std::span<storage_idx_t> links) const {
+    FAISS_ASSERT(query_level >= 0 && max_neighbors > 0);
+    FAISS_ASSERT(
+            links.size() ==
+            (static_cast<size_t>(query_level) + 1) * max_neighbors);
+    std::ranges::fill(links, -1);
+    if (entry_point < 0) {
+        return;
+    }
+    if (is_similarity) {
+        find_external_neighbors_impl<C_similarity>(
+                *this, qdis, query_level, max_neighbors, vt, links);
+    } else {
+        find_external_neighbors_impl<C_distance>(
+                *this, qdis, query_level, max_neighbors, vt, links);
+    }
+}
 
 void HNSW::compute_forward_links_deterministic(
         DistanceComputer& ptdis,

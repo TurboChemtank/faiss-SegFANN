@@ -903,7 +903,7 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
         FAISS_THROW_IF_NOT_MSG(
                 !(io_flags & IO_FLAG_SKIP_STORAGE),
                 "Segmented HNSW requires its shared vector store");
-        uint32_t h = fourcc("IHsF");
+        uint32_t h = fourcc(segmented->range_ ? "IHsR" : "IHsF");
         WRITE1(h);
         WRITE1(segmented->M_);
         WRITE1(segmented->efConstruction);
@@ -916,10 +916,31 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
         WRITEVECTOR(rng_bytes);
         const size_t count = segmented->segments_.size();
         WRITE1(count);
-        for (const auto& segment : segmented->segments_) {
+        const auto write_segment = [&](const auto& segment) {
             WRITE1(segment->label);
             WRITEVECTOR(segment->ids);
             write_HNSW(&segment->graph, f);
+        };
+        for (const auto& segment : segmented->segments_) {
+            write_segment(segment);
+        }
+        if (segmented->range_) {
+            const auto& range = *segmented->range_;
+            WRITEVECTOR(range.cuts);
+            WRITE1(range.cross_degree);
+            WRITEVECTOR(range.values);
+            const std::vector<HNSW::storage_idx_t> empty;
+            for (const auto& bucket : range.buckets) {
+                const uint8_t present = bucket.segment != nullptr;
+                WRITE1(present);
+                if (present) {
+                    write_segment(bucket.segment);
+                    for (const auto& edges : bucket.cross_edges) {
+                        const auto& links = edges ? *edges : empty;
+                        WRITEVECTOR(links);
+                    }
+                }
+            }
         }
     } else if (const IndexHNSW* idxhnsw = dynamic_cast<const IndexHNSW*>(idx)) {
         uint32_t h = dynamic_cast<const IndexHNSWFlatPanorama*>(idx)

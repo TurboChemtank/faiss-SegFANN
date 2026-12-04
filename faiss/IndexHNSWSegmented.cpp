@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -18,6 +19,7 @@
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/FaissException.h>
 #include <faiss/impl/IDSelector.h>
+#include <faiss/impl/VisitedTable.h>
 
 namespace faiss {
 namespace {
@@ -87,11 +89,29 @@ struct OwnedSegmentDistanceComputer : SegmentDistanceComputer {
 } // namespace
 
 struct IndexHNSWSegmentedFlat::FilterExpression {
-    enum class Op { Label, And, Or };
+    enum class Op { Label, Range, And, Or };
 
     Op op;
     Label label = 0;
     std::vector<FilterExpression> children;
+    std::array<double, 2> bounds{};
+
+    // A necessary cover of a subtree. Range postings are the exact scalar
+    // interval, sorted by value, even if its boundary buckets are much larger.
+    struct Source {
+        const Segment* label_segment = nullptr;
+        std::span<const Vertex> range_ids;
+
+        size_t size() const {
+            return label_segment ? label_segment->ids.size() : range_ids.size();
+        }
+    };
+    using Sources = std::vector<Source>;
+
+    bool has_range() const {
+        return op == Op::Range ||
+                std::ranges::any_of(children, &FilterExpression::has_range);
+    }
 
     bool is_disjunction() const {
         return op == Op::Label ||
@@ -104,48 +124,71 @@ struct IndexHNSWSegmentedFlat::FilterExpression {
                          }));
     }
 
-    bool matches(std::span<const Label> labels) const {
+    bool matches(std::span<const Label> labels, double value) const {
         if (op == Op::Label) {
             return std::binary_search(labels.begin(), labels.end(), label);
         }
+        if (op == Op::Range) {
+            return bounds[0] <= value && value <= bounds[1];
+        }
         const auto matches_child = [&](const FilterExpression& child) {
-            return child.matches(labels);
+            return child.matches(labels, value);
         };
         return op == Op::And
                 ? std::all_of(children.begin(), children.end(), matches_child)
                 : std::any_of(children.begin(), children.end(), matches_child);
     }
 
-    // Every matching point has at least one of these labels. Missing segments
-    // make a leaf impossible. AND needs one child cover, while OR needs all
-    // viable child covers.
-    template <class SegmentSize>
-    LabelSet navigation_labels(const SegmentSize& size_of) const {
-        if (op == Op::Label) {
-            return size_of(label) > 0 ? LabelSet{label} : LabelSet{};
+    // AND needs one child cover, while OR needs all viable child covers.
+    template <class Resolve>
+    Sources navigation_sources(const Resolve& resolve) const {
+        if (op == Op::Label || op == Op::Range) {
+            const auto source = resolve(*this);
+            return source.size() > 0 ? Sources{source} : Sources{};
         }
-        LabelSet labels;
+        Sources sources;
         size_t best_cost = std::numeric_limits<size_t>::max();
         for (const auto& child : children) {
-            auto route = child.navigation_labels(size_of);
+            auto route = child.navigation_sources(resolve);
             if (op == Op::Or) {
-                labels.insert(labels.end(), route.begin(), route.end());
+                sources.insert(sources.end(), route.begin(), route.end());
                 continue;
             }
             if (route.empty()) {
                 return {};
             }
             size_t cost = 0;
-            for (Label candidate : route) {
-                cost += size_of(candidate);
+            for (const auto& candidate : route) {
+                cost += candidate.size();
             }
             if (cost < best_cost) {
                 best_cost = cost;
-                labels = std::move(route);
+                sources = std::move(route);
             }
         }
-        normalize(labels);
-        return labels;
+        if (op == Op::Or) {
+            // All nonempty numeric spans refer to the same backing array.
+            std::ranges::sort(sources, [](const Source& a, const Source& b) {
+                if (a.label_segment && b.label_segment) {
+                    return a.label_segment->label < b.label_segment->label;
+                }
+                if (a.label_segment || b.label_segment) {
+                    return a.label_segment != nullptr;
+                }
+                if (a.range_ids.data() != b.range_ids.data()) {
+                    return a.range_ids.data() < b.range_ids.data();
+                }
+                return a.range_ids.size() < b.range_ids.size();
+            });
+            auto duplicates = std::ranges::unique(
+                    sources, [](const Source& a, const Source& b) {
+                        return a.label_segment == b.label_segment &&
+                                a.range_ids.data() == b.range_ids.data() &&
+                                a.range_ids.size() == b.range_ids.size();
+                    });
+            sources.erase(duplicates.begin(), duplicates.end());
+        }
+        return sources;
     }
 
     struct Parser;
@@ -177,6 +220,19 @@ struct IndexHNSWSegmentedFlat::FilterExpression::Parser {
         }
         ++pos;
         return true;
+    }
+
+    double parse_bound() {
+        skip_space();
+        double value = 0;
+        const auto [after, error] = std::from_chars(
+                text.data() + pos, text.data() + text.size(), value);
+        FAISS_THROW_IF_NOT_FMT(
+                error == std::errc() && std::isfinite(value),
+                "Expected a finite range bound at byte %zu",
+                pos);
+        pos = static_cast<size_t>(after - text.data());
+        return value;
     }
 
     FilterExpression parse_or(size_t depth) {
@@ -212,6 +268,14 @@ struct IndexHNSWSegmentedFlat::FilterExpression::Parser {
             FAISS_THROW_IF_NOT_FMT(take(')'), "Expected ')' at byte %zu", pos);
             return result;
         }
+        if (take('[')) {
+            const double lower = parse_bound();
+            FAISS_THROW_IF_NOT_FMT(take(','), "Expected ',' at byte %zu", pos);
+            const double upper = parse_bound();
+            FAISS_THROW_IF_NOT_FMT(take(']'), "Expected ']' at byte %zu", pos);
+            FAISS_THROW_IF_NOT_MSG(lower <= upper, "Invalid range bounds");
+            return {Op::Range, 0, {}, {lower, upper}};
+        }
         Label label = 0;
         const char* end = text.data() + text.size();
         auto [after, error] = std::from_chars(text.data() + pos, end, label);
@@ -222,6 +286,13 @@ struct IndexHNSWSegmentedFlat::FilterExpression::Parser {
         pos = static_cast<size_t>(after - text.data());
         return {Op::Label, label, {}};
     }
+};
+
+struct IndexHNSWSegmentedFlat::SearchPlan {
+    std::vector<const Segment*> labels;
+    std::vector<uint8_t> active_buckets;
+    std::vector<std::span<const Vertex>> range_postings;
+    bool check_range = false;
 };
 
 /// Result eligibility is checked independently of graph traversal.
@@ -310,21 +381,199 @@ IndexHNSWSegmentedFlat::IndexHNSWSegmentedFlat(
             "Segmented HNSW supports L2 and inner product");
 }
 
-void IndexHNSWSegmentedFlat::add(idx_t n, const float* x) {
+size_t IndexHNSWSegmentedFlat::RangeData::bucket_of(double value) const {
+    return std::upper_bound(cuts.begin(), cuts.end(), value) - cuts.begin();
+}
+
+std::span<const IndexHNSWSegmentedFlat::Vertex> IndexHNSWSegmentedFlat::
+        RangeData::matching_ids(double lower, double upper) const {
+    const auto value_of = [&](Vertex id) { return values[id]; };
+    const auto first = std::ranges::lower_bound(order, lower, {}, value_of);
+    const auto last =
+            std::ranges::upper_bound(first, order.end(), upper, {}, value_of);
+    return std::span(first, last);
+}
+
+std::shared_ptr<IndexHNSWSegmentedFlat::RangeData> IndexHNSWSegmentedFlat::
+        make_range_data(std::span<const double> cut_points, int cross_degree) {
+    FAISS_THROW_IF_NOT_MSG(
+            cross_degree >= 0 && cross_degree <= 1024,
+            "Range cross degree must be in [0, 1024]");
     FAISS_THROW_IF_NOT(
-            n >= 0 &&
-            n <= std::numeric_limits<HNSW::storage_idx_t>::max() - ntotal);
-    add_with_labels(n, x, std::vector<LabelSet>(n));
+            cut_points.size() <
+            static_cast<size_t>(std::numeric_limits<Vertex>::max()));
+    for (size_t i = 0; i < cut_points.size(); ++i) {
+        FAISS_THROW_IF_NOT_MSG(
+                std::isfinite(cut_points[i]) &&
+                        (i == 0 || cut_points[i - 1] < cut_points[i]),
+                "Range cut points must be finite and strictly increasing");
+    }
+    auto range = std::make_shared<RangeData>();
+    range->cuts.assign(cut_points.begin(), cut_points.end());
+    range->cross_degree = cross_degree;
+    range->buckets.resize(cut_points.size() + 1);
+    return range;
+}
+
+void IndexHNSWSegmentedFlat::configure_range(
+        std::span<const double> cut_points,
+        int cross_degree) {
+    FAISS_THROW_IF_NOT_MSG(ntotal == 0, "Configure range before adding points");
+    range_ = make_range_data(cut_points, cross_degree);
+}
+
+void IndexHNSWSegmentedFlat::set_cross_offsets(
+        RangeBucket& bucket,
+        int cross_degree) {
+    auto offsets = std::make_shared<std::vector<size_t>>();
+    const auto& levels = bucket.segment->graph.levels;
+    offsets->reserve(levels.size() + 1);
+    offsets->push_back(0);
+    for (int level_count : levels) {
+        const size_t slots = static_cast<size_t>(level_count) * cross_degree;
+        FAISS_THROW_IF_NOT(
+                slots <= std::numeric_limits<size_t>::max() - offsets->back());
+        offsets->push_back(offsets->back() + slots);
+    }
+    bucket.cross_offsets = std::move(offsets);
+}
+
+void IndexHNSWSegmentedFlat::rebuild_range_metadata(RangeData& range) const {
+    FAISS_THROW_IF_NOT(range.values.size() == static_cast<size_t>(ntotal));
+    range.bucket_by_id.assign(ntotal, -1);
+    range.local_by_id.assign(ntotal, -1);
+    range.order.clear();
+    for (size_t b = 0; b < range.buckets.size(); ++b) {
+        const auto& bucket = range.buckets[b];
+        if (!bucket.segment) {
+            continue;
+        }
+        for (size_t local = 0; local < bucket.segment->ids.size(); ++local) {
+            const idx_t id = bucket.segment->ids[local];
+            FAISS_THROW_IF_NOT(
+                    range.bucket_by_id[id] == -1 &&
+                    std::isfinite(range.values[id]) &&
+                    range.bucket_of(range.values[id]) == b);
+            range.bucket_by_id[id] = b;
+            range.local_by_id[id] = local;
+            range.order.push_back(id);
+        }
+    }
+    for (idx_t id = 0; id < ntotal; ++id) {
+        FAISS_THROW_IF_NOT(
+                (range.bucket_by_id[id] >= 0) || std::isnan(range.values[id]));
+    }
+    std::ranges::stable_sort(
+            range.order, {}, [&](Vertex id) { return range.values[id]; });
+}
+
+void IndexHNSWSegmentedFlat::build_cross_edges(
+        RangeData& range,
+        const std::vector<uint8_t>& touched) const {
+    const int degree = range.cross_degree;
+    if (degree == 0) {
+        return;
+    }
+    for (size_t b = 0; b < range.buckets.size(); ++b) {
+        auto& source = range.buckets[b];
+        if (!source.segment) {
+            continue;
+        }
+        for (size_t side = 0; side < 2; ++side) {
+            const size_t target_bucket = side == 0 ? b - 1 : b + 1;
+            if (target_bucket >= range.buckets.size() ||
+                (!touched[b] && !touched[target_bucket])) {
+                continue;
+            }
+            const auto& target = range.buckets[target_bucket].segment;
+            if (!target) {
+                continue;
+            }
+            auto edges = std::make_shared<std::vector<Vertex>>(
+                    source.cross_offsets->back());
+            std::exception_ptr error;
+            std::atomic<bool> failed{false};
+            const auto& ids = source.segment->ids;
+            const auto& offsets = *source.cross_offsets;
+#pragma omp parallel if (ids.size() > 100)
+            {
+                std::unique_ptr<DistanceComputer> distance;
+                VisitedTable* visited = nullptr;
+                try {
+                    distance.reset(storage_.get_distance_computer());
+                    visited = &VisitedTable::get_reusable(
+                            target->ids.size(),
+                            target->graph.use_visited_hashset);
+                } catch (...) {
+                    omp_capture_exception(error, [&] { failed = true; });
+                }
+#pragma omp for schedule(static)
+                for (size_t local = 0; local < ids.size(); ++local) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        continue;
+                    }
+                    try {
+                        SegmentDistanceComputer qdis(*distance, target->ids);
+                        qdis.set_query(storage_.get_xb() + ids[local] * d);
+                        auto links = std::span(*edges).subspan(
+                                offsets[local],
+                                offsets[local + 1] - offsets[local]);
+                        target->graph.find_external_neighbors(
+                                qdis,
+                                source.segment->graph.levels[local] - 1,
+                                degree,
+                                *visited,
+                                links);
+                        for (auto& neighbor : links) {
+                            if (neighbor >= 0) {
+                                neighbor = target->ids[neighbor];
+                            }
+                        }
+                    } catch (...) {
+                        omp_capture_exception(error, [&] { failed = true; });
+                    }
+                }
+            }
+            if (error) {
+                std::rethrow_exception(error);
+            }
+            source.cross_edges[side] = std::move(edges);
+        }
+    }
+}
+
+void IndexHNSWSegmentedFlat::add(idx_t n, const float* x) {
+    add_points(n, x, {}, {});
 }
 
 void IndexHNSWSegmentedFlat::add_with_labels(
         idx_t n,
         const float* x,
         const std::vector<LabelSet>& labels) {
+    FAISS_THROW_IF_NOT(n >= 0 && static_cast<size_t>(n) == labels.size());
+    add_points(n, x, labels, {});
+}
+
+void IndexHNSWSegmentedFlat::add_with_range(
+        idx_t n,
+        const float* x,
+        std::span<const double> values,
+        const std::vector<LabelSet>& labels) {
+    FAISS_THROW_IF_NOT_MSG(
+            range_, "Configure range before adding numeric values");
+    FAISS_THROW_IF_NOT(n >= 0 && static_cast<size_t>(n) == values.size());
+    FAISS_THROW_IF_NOT(labels.empty() || labels.size() == values.size());
+    add_points(n, x, labels, values);
+}
+
+void IndexHNSWSegmentedFlat::add_points(
+        idx_t n,
+        const float* x,
+        const std::vector<LabelSet>& labels,
+        std::span<const double> values) {
     FAISS_THROW_IF_NOT(
             n >= 0 &&
             n <= std::numeric_limits<HNSW::storage_idx_t>::max() - ntotal);
-    FAISS_THROW_IF_NOT(static_cast<size_t>(n) == labels.size());
     if (n == 0) {
         return;
     }
@@ -346,7 +595,9 @@ void IndexHNSWSegmentedFlat::add_with_labels(
     new_offsets.reserve(n);
     LabelSet normalized;
     for (idx_t i = 0; i < n; ++i) {
-        normalized = labels[i];
+        if (!labels.empty()) {
+            normalized = labels[i];
+        }
         normalize(normalized);
         for (Label label : normalized) {
             const Addition addition{old_size + i, new_labels.size()};
@@ -411,6 +662,32 @@ void IndexHNSWSegmentedFlat::add_with_labels(
     std::vector<int> new_levels;
     std::vector<HNSW::storage_idx_t> new_local_ids(new_labels.size());
     new_levels.reserve(n);
+    auto new_range = range_ ? std::make_shared<RangeData>(*range_) : nullptr;
+    std::vector<std::vector<Addition>> range_additions;
+    if (new_range) {
+        new_range->values.resize(
+                new_size, std::numeric_limits<double>::quiet_NaN());
+        new_range->bucket_by_id.resize(new_size, -1);
+        new_range->local_by_id.resize(new_size, -1);
+    }
+    if (!values.empty()) {
+        range_additions.resize(new_range->buckets.size());
+        const auto old_order_size = new_range->order.size();
+        for (idx_t i = 0; i < n; ++i) {
+            FAISS_THROW_IF_NOT_MSG(
+                    std::isfinite(values[i]), "Numeric values must be finite");
+            const idx_t id = old_size + i;
+            const size_t bucket = new_range->bucket_of(values[i]);
+            new_range->values[id] = values[i];
+            new_range->bucket_by_id[id] = bucket;
+            new_range->order.push_back(id);
+            range_additions[bucket].push_back({id, static_cast<size_t>(id)});
+        }
+        const auto value_of = [&](Vertex id) { return new_range->values[id]; };
+        const auto added = new_range->order.begin() + old_order_size;
+        std::ranges::stable_sort(added, new_range->order.end(), {}, value_of);
+        std::ranges::inplace_merge(new_range->order, added, {}, value_of);
+    }
     try {
         for (idx_t i = 0; i < n; ++i) {
             new_levels.push_back(level_sampler_.random_level());
@@ -418,9 +695,10 @@ void IndexHNSWSegmentedFlat::add_with_labels(
         storage_.add(n, x);
 
         const auto build_segment = [&](Label label,
+                                       const Segment* existing,
                                        const auto& additions,
-                                       const auto& get_addition) {
-            const Segment* existing = find_segment(label);
+                                       const auto& get_addition,
+                                       auto& local_ids) {
             auto segment = existing ? std::make_shared<Segment>(*existing)
                                     : std::make_shared<Segment>(label, M_);
             const size_t n0 = segment->ids.size();
@@ -431,7 +709,7 @@ void IndexHNSWSegmentedFlat::add_with_labels(
             graph.levels.reserve(n0 + additions.size());
             for (const auto& element : additions) {
                 const auto& [id, membership] = get_addition(element);
-                new_local_ids[membership] = segment->ids.size();
+                local_ids[membership] = segment->ids.size();
                 segment->ids.push_back(id);
                 // Reuse the same height in every label graph for this point.
                 graph.levels.push_back(new_levels[id - old_size] + 1);
@@ -455,17 +733,20 @@ void IndexHNSWSegmentedFlat::add_with_labels(
                         distance.set_query(
                                 storage_.get_xb() + segment->ids[id] * d);
                     });
-            staged.push_back(std::move(segment));
+            return segment;
         };
 
+        const auto unchanged = [](const Addition& addition) -> const Addition& {
+            return addition;
+        };
         for (size_t label = 0; label < dense_additions.size(); ++label) {
             if (!dense_additions[label].empty()) {
-                build_segment(
+                staged.push_back(build_segment(
                         label,
+                        find_segment(label),
                         dense_additions[label],
-                        [](const Addition& addition) -> const Addition& {
-                            return addition;
-                        });
+                        unchanged,
+                        new_local_ids));
             }
         }
         const auto sparse = std::span(sparse_additions);
@@ -474,12 +755,14 @@ void IndexHNSWSegmentedFlat::add_with_labels(
             while (hi < sparse.size() && sparse[hi].first == sparse[lo].first) {
                 ++hi;
             }
-            build_segment(
+            staged.push_back(build_segment(
                     sparse[lo].first,
+                    find_segment(sparse[lo].first),
                     sparse.subspan(lo, hi - lo),
                     [](const auto& item) -> const Addition& {
                         return item.second;
-                    });
+                    },
+                    new_local_ids));
             lo = hi;
         }
 
@@ -496,6 +779,26 @@ void IndexHNSWSegmentedFlat::add_with_labels(
         }
         merged.insert(merged.end(), old, segments_.end());
         label_table = make_label_table(merged);
+        if (!range_additions.empty()) {
+            std::vector<uint8_t> touched(range_additions.size());
+            for (size_t b = 0; b < range_additions.size(); ++b) {
+                if (range_additions[b].empty()) {
+                    continue;
+                }
+                auto& bucket = new_range->buckets[b];
+                bucket.segment = build_segment(
+                        b,
+                        bucket.segment.get(),
+                        range_additions[b],
+                        unchanged,
+                        new_range->local_by_id);
+                if (new_range->cross_degree > 0) {
+                    set_cross_offsets(bucket, new_range->cross_degree);
+                }
+                touched[b] = 1;
+            }
+            build_cross_edges(*new_range, touched);
+        }
     } catch (...) {
         storage_.codes.resize(old_size * storage_.code_size);
         storage_.ntotal = old_size;
@@ -515,6 +818,7 @@ void IndexHNSWSegmentedFlat::add_with_labels(
     if (!new_labels.empty()) {
         label_set_order_.swap(merged_order);
     }
+    range_ = std::move(new_range);
     ntotal = new_size;
 }
 
@@ -573,7 +877,7 @@ void replace_worst(
 
 template <class C>
 void IndexHNSWSegmentedFlat::search_segments(
-        const std::vector<const Segment*>& segments,
+        const SearchPlan& plan,
         const std::vector<Label>& query_labels,
         const FilterExpression* expression,
         const SearchParametersHNSWSegmented& params,
@@ -582,6 +886,7 @@ void IndexHNSWSegmentedFlat::search_segments(
         idx_t k,
         float* distances,
         idx_t* labels) const {
+    const auto& segments = plan.labels;
     const bool accept_all = !params.sel &&
             (expression ? expression->is_disjunction()
                         : params.mode == HNSWSegmentFilterMode::Any);
@@ -590,7 +895,13 @@ void IndexHNSWSegmentedFlat::search_segments(
             return false;
         }
         if (expression) {
-            return expression->matches(labels_at(id));
+            const double value = plan.check_range
+                    ? range_->values[id]
+                    : std::numeric_limits<double>::quiet_NaN();
+            if (expression->op == FilterExpression::Op::Range) {
+                return expression->matches({}, value);
+            }
+            return expression->matches(labels_at(id), value);
         }
         if (params.mode == HNSWSegmentFilterMode::Any) {
             return true;
@@ -603,6 +914,35 @@ void IndexHNSWSegmentedFlat::search_segments(
 
     std::vector<Vertex> seed_ids;
     bool exhaustive = false;
+    const size_t cutoff = std::max<size_t>(
+            k,
+            std::clamp<size_t>(
+                    4 * static_cast<size_t>(params.efSearch), 128, 2048));
+    if (plan.check_range) {
+        size_t cover_size = 0;
+        for (const auto* segment : segments) {
+            cover_size += segment->ids.size();
+        }
+        for (auto ids : plan.range_postings) {
+            cover_size += ids.size();
+        }
+        exhaustive = cover_size <= cutoff;
+        if (exhaustive) {
+            const auto collect = [&](const auto& ids) {
+                for (Vertex id : ids) {
+                    if (accepts(id)) {
+                        seed_ids.push_back(id);
+                    }
+                }
+            };
+            for (const auto* segment : segments) {
+                collect(segment->ids);
+            }
+            for (auto ids : plan.range_postings) {
+                collect(ids);
+            }
+        }
+    }
     if (!expression && params.mode == HNSWSegmentFilterMode::Equal &&
         !segments.empty()) {
         const auto group = std::ranges::equal_range(
@@ -612,9 +952,7 @@ void IndexHNSWSegmentedFlat::search_segments(
                 [&](Vertex id) { return labels_at(id); });
         // A small equality group is cheaper to score directly. Larger
         // groups provide uniformly spaced, already-matching graph starts.
-        const size_t cutoff = std::clamp<size_t>(
-                4 * static_cast<size_t>(params.efSearch), 128, 2048);
-        exhaustive = group.size() <= std::max<size_t>(k, cutoff);
+        exhaustive = group.size() <= cutoff;
         if (exhaustive) {
             for (Vertex id : group) {
                 if (!params.sel || params.sel->is_member(id)) {
@@ -632,8 +970,10 @@ void IndexHNSWSegmentedFlat::search_segments(
         }
     }
     if (!exhaustive) {
-        for (const Segment* segment : segments) {
-            const Vertex id = segment->ids[segment->graph.entry_point];
+        const auto collect_starts = [&](const Segment& segment,
+                                        const auto& postings,
+                                        bool value_ordered) {
+            const Vertex id = segment.ids[segment.graph.entry_point];
             if (accept_all || accepts(id)) {
                 seed_ids.push_back(id);
             }
@@ -641,10 +981,26 @@ void IndexHNSWSegmentedFlat::search_segments(
                 !(!expression && params.mode == HNSWSegmentFilterMode::Equal &&
                   !seed_ids.empty())) {
                 // A strict filter can reject the graph entry or split the
-                // graph. Take a few matching starts from the label postings.
+                // graph. Take a few matching starts from the postings.
                 const size_t count = std::max<idx_t>(k, 8);
+                if (value_ordered) {
+                    const size_t initial = seed_ids.size();
+                    const size_t samples = std::min(count, postings.size());
+                    for (size_t i = 0; i < samples; ++i) {
+                        const size_t pos = samples == 1
+                                ? 0
+                                : i * (postings.size() - 1) / (samples - 1);
+                        const Vertex point = postings[pos];
+                        if (point != id && accepts(point)) {
+                            seed_ids.push_back(point);
+                        }
+                    }
+                    if (seed_ids.size() != initial) {
+                        return;
+                    }
+                }
                 size_t found = 0;
-                for (idx_t point : segment->ids) {
+                for (idx_t point : postings) {
                     if (point != id && accepts(point)) {
                         seed_ids.push_back(point);
                         if (++found == count) {
@@ -653,7 +1009,16 @@ void IndexHNSWSegmentedFlat::search_segments(
                     }
                 }
             }
+        };
+        for (const Segment* segment : segments) {
+            collect_starts(*segment, segment->ids, false);
         }
+        for (auto ids : plan.range_postings) {
+            const auto bucket = range_->bucket_by_id[ids.front()];
+            collect_starts(*range_->buckets[bucket].segment, ids, true);
+        }
+    }
+    if (!exhaustive || plan.check_range) {
         std::sort(seed_ids.begin(), seed_ids.end());
         seed_ids.erase(
                 std::unique(seed_ids.begin(), seed_ids.end()), seed_ids.end());
@@ -669,7 +1034,10 @@ void IndexHNSWSegmentedFlat::search_segments(
         });
     }
     const int max_level = exhaustive ? 0 : levels_[seed_ids.front()];
-    const size_t beam = std::min<size_t>(segments.size(), 8);
+    const size_t beam = std::min<size_t>(
+            segments.size() +
+                    std::ranges::count(plan.active_buckets, uint8_t{1}),
+            8);
     const size_t ef = std::min<idx_t>(
             ntotal, exhaustive ? k : std::max<idx_t>(params.efSearch, k));
     const int* const neighbor_counts =
@@ -880,7 +1248,8 @@ void IndexHNSWSegmentedFlat::search_segments(
                             count = 0;
                         }
                     };
-                    const auto expand = [&](Vertex point, size_t bridge_limit) {
+                    const auto expand_labels = [&](Vertex point,
+                                                   size_t bridge_limit) {
                         const size_t begin = point_offsets_[point];
                         const size_t end = point_offsets_[point + 1];
                         for (size_t slot = begin; slot < end; ++slot) {
@@ -918,6 +1287,46 @@ void IndexHNSWSegmentedFlat::search_segments(
                             }
                             if constexpr (FewSegments == 1) {
                                 break;
+                            }
+                        }
+                    };
+                    const auto expand = [&](Vertex point, size_t bridge_limit) {
+                        if (!segments.empty()) {
+                            expand_labels(point, bridge_limit);
+                        }
+                        if (plan.active_buckets.empty() ||
+                            range_->bucket_by_id[point] < 0) {
+                            return;
+                        }
+                        const size_t own = range_->bucket_by_id[point];
+                        const Vertex local = range_->local_by_id[point];
+                        const auto& bucket = range_->buckets[own];
+                        if (plan.active_buckets[own]) {
+                            const auto& segment = *bucket.segment;
+                            size_t first, last;
+                            segment.graph.neighbor_range(
+                                    local, level, &first, &last);
+                            for (size_t i = first; i < last; ++i) {
+                                const Vertex neighbor =
+                                        segment.graph.neighbors[i];
+                                if (neighbor < 0) {
+                                    break;
+                                }
+                                visit(segment.ids[neighbor], bridge_limit);
+                            }
+                        }
+                        for (size_t side = 0; side < 2; ++side) {
+                            const size_t target = side == 0 ? own - 1 : own + 1;
+                            if (target >= plan.active_buckets.size() ||
+                                !plan.active_buckets[target]) {
+                                continue;
+                            }
+                            for (Vertex neighbor :
+                                 cross_neighbors(bucket, local, level, side)) {
+                                if (neighbor < 0) {
+                                    break;
+                                }
+                                visit(neighbor, bridge_limit);
                             }
                         }
                     };
@@ -1049,19 +1458,49 @@ void IndexHNSWSegmentedFlat::search(
     FAISS_THROW_IF_NOT(filter->efSearch > 0);
     LabelSet query_labels;
     std::optional<FilterExpression> expression;
-    std::vector<const Segment*> selected;
+    SearchPlan plan;
+    auto& selected = plan.labels;
     if (!filter->filter_expression.empty()) {
         FAISS_THROW_IF_NOT_MSG(
                 filter->labels.empty(),
                 "Specify either labels or a filter expression");
         expression.emplace(
                 FilterExpression::Parser{filter->filter_expression}.parse());
-        const auto size_of = [&](Label label) -> size_t {
-            const auto* segment = find_segment(label);
-            return segment ? segment->ids.size() : 0;
-        };
-        for (Label label : expression->navigation_labels(size_of)) {
-            selected.push_back(find_segment(label));
+        plan.check_range = expression->has_range();
+        FAISS_THROW_IF_NOT_MSG(
+                !plan.check_range || range_,
+                "Configure range before searching numeric intervals");
+        const auto sources = expression->navigation_sources(
+                [&](const FilterExpression& leaf) -> FilterExpression::Source {
+                    if (leaf.op == FilterExpression::Op::Label) {
+                        return {find_segment(leaf.label), {}};
+                    }
+                    return {nullptr,
+                            range_->matching_ids(
+                                    leaf.bounds[0], leaf.bounds[1])};
+                });
+        for (const auto& source : sources) {
+            if (source.label_segment) {
+                selected.push_back(source.label_segment);
+                continue;
+            }
+            if (plan.active_buckets.empty()) {
+                plan.active_buckets.resize(range_->buckets.size());
+            }
+            // Values sorted in scalar order are also in bucket order. Slice
+            // out each actual nonempty intersection for seeding and scans.
+            auto ids = source.range_ids;
+            while (!ids.empty()) {
+                const auto bucket = range_->bucket_by_id[ids.front()];
+                const auto end =
+                        std::ranges::partition_point(ids, [&](Vertex id) {
+                            return range_->bucket_by_id[id] == bucket;
+                        });
+                const size_t count = end - ids.begin();
+                plan.active_buckets[bucket] = 1;
+                plan.range_postings.push_back(ids.first(count));
+                ids = ids.subspan(count);
+            }
         }
     } else {
         FAISS_THROW_IF_NOT(
@@ -1094,7 +1533,7 @@ void IndexHNSWSegmentedFlat::search(
             expression ? &*expression : nullptr;
     if (metric_type == METRIC_INNER_PRODUCT) {
         search_segments<HNSW::C_similarity>(
-                selected,
+                plan,
                 query_labels,
                 parsed_expression,
                 *filter,
@@ -1105,7 +1544,7 @@ void IndexHNSWSegmentedFlat::search(
                 labels);
     } else {
         search_segments<HNSW::C_distance>(
-                selected,
+                plan,
                 query_labels,
                 parsed_expression,
                 *filter,
@@ -1153,7 +1592,56 @@ std::vector<idx_t> IndexHNSWSegmentedFlat::neighbors(
     return result;
 }
 
+std::span<const IndexHNSWSegmentedFlat::Vertex> IndexHNSWSegmentedFlat::
+        cross_neighbors(
+                const RangeBucket& bucket,
+                Vertex local,
+                int level,
+                size_t side) const {
+    if (!bucket.cross_edges[side]) {
+        return {};
+    }
+    const size_t degree = range_->cross_degree;
+    const size_t offset = (*bucket.cross_offsets)[local] + level * degree;
+    return std::span(*bucket.cross_edges[side]).subspan(offset, degree);
+}
+
+std::vector<idx_t> IndexHNSWSegmentedFlat::range_neighbors(
+        idx_t id,
+        int level,
+        size_t target) const {
+    if (level < 0 || level > point_level(id) || !range_ ||
+        range_->bucket_by_id[id] < 0 || target >= range_->buckets.size()) {
+        return {};
+    }
+    const size_t own = range_->bucket_by_id[id];
+    const Vertex local = range_->local_by_id[id];
+    const auto& bucket = range_->buckets[own];
+    std::vector<idx_t> result;
+    if (target == own) {
+        const auto& segment = *bucket.segment;
+        size_t first, last;
+        segment.graph.neighbor_range(local, level, &first, &last);
+        for (size_t i = first; i < last && segment.graph.neighbors[i] >= 0;
+             ++i) {
+            result.push_back(segment.ids[segment.graph.neighbors[i]]);
+        }
+    } else if (target + 1 == own || target == own + 1) {
+        for (Vertex neighbor :
+             cross_neighbors(bucket, local, level, target > own)) {
+            if (neighbor < 0) {
+                break;
+            }
+            result.push_back(neighbor);
+        }
+    }
+    return result;
+}
+
 void IndexHNSWSegmentedFlat::reset() {
+    auto empty_range = range_
+            ? make_range_data(range_->cuts, range_->cross_degree)
+            : nullptr;
     storage_.reset();
     level_sampler_.rng = RandomGenerator(12345);
     levels_.clear();
@@ -1163,6 +1651,7 @@ void IndexHNSWSegmentedFlat::reset() {
     label_set_order_.clear();
     segments_by_label_.clear();
     segments_.clear();
+    range_ = std::move(empty_range);
     ntotal = 0;
 }
 

@@ -2632,7 +2632,7 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
                         idxp->code_size,
                         "Index2Layer codes"));
         idx = std::move(idxp);
-    } else if (h == fourcc("IHsF")) {
+    } else if (h == fourcc("IHsF") || h == fourcc("IHsR")) {
         int M, ef_construction;
         READ1(M);
         READ1(ef_construction);
@@ -2684,15 +2684,9 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
         FAISS_THROW_IF_NOT(
                 static_cast<bool>(rng_state >> segmented->level_sampler_.rng.mt));
 
-        size_t count;
-        READ1(count);
-        FAISS_CHECK_DESERIALIZATION_LOOP_LIMIT(count, "IHsF segment count");
-        for (size_t i = 0; i < count; ++i) {
+        const auto read_segment = [&]() {
             HNSWSegmentLabel label;
             READ1(label);
-            FAISS_THROW_IF_NOT(
-                    segmented->segments_.empty() ||
-                    label > segmented->segments_.back()->label);
             auto segment = std::make_shared<IndexHNSWSegmentedFlat::Segment>(label, M);
             READVECTOR(segment->ids);
             auto& graph = segment->graph;
@@ -2724,9 +2718,84 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
                     }
                 }
             }
+            return segment;
+        };
+        size_t count;
+        READ1(count);
+        FAISS_CHECK_DESERIALIZATION_LOOP_LIMIT(count, "IHsF segment count");
+        for (size_t i = 0; i < count; ++i) {
+            auto segment = read_segment();
+            FAISS_THROW_IF_NOT(
+                    segmented->segments_.empty() ||
+                    segment->label > segmented->segments_.back()->label);
             segmented->segments_.push_back(std::move(segment));
         }
         segmented->rebuild_memberships();
+        if (h == fourcc("IHsR")) {
+            std::vector<double> cuts;
+            int degree;
+            READVECTOR(cuts);
+            READ1(degree);
+            FAISS_CHECK_DESERIALIZATION_LOOP_LIMIT(
+                    cuts.size() + 1, "IHsR bucket count");
+            auto range = IndexHNSWSegmentedFlat::make_range_data(cuts, degree);
+            READVECTOR(range->values);
+            for (size_t b = 0; b < range->buckets.size(); ++b) {
+                uint8_t present;
+                READ1(present);
+                FAISS_THROW_IF_NOT(present <= 1);
+                if (!present) {
+                    continue;
+                }
+                auto& bucket = range->buckets[b];
+                bucket.segment = read_segment();
+                FAISS_THROW_IF_NOT(bucket.segment->label == b);
+                if (degree > 0) {
+                    IndexHNSWSegmentedFlat::set_cross_offsets(bucket, degree);
+                }
+                for (auto& links : bucket.cross_edges) {
+                    auto edges = std::make_shared<
+                            std::vector<HNSW::storage_idx_t>>();
+                    READVECTOR(*edges);
+                    if (!edges->empty()) {
+                        FAISS_THROW_IF_NOT(
+                                degree > 0 &&
+                                edges->size() == bucket.cross_offsets->back());
+                        links = std::move(edges);
+                    }
+                }
+            }
+            segmented->rebuild_range_metadata(*range);
+            for (size_t b = 0; b < range->buckets.size(); ++b) {
+                const auto& bucket = range->buckets[b];
+                for (size_t side = 0; side < bucket.cross_edges.size();
+                     ++side) {
+                    if (!bucket.cross_edges[side]) {
+                        continue;
+                    }
+                    const size_t target = side == 0 ? b - 1 : b + 1;
+                    FAISS_THROW_IF_NOT(target < range->buckets.size());
+                    const auto& edges = *bucket.cross_edges[side];
+                    const auto& offsets = *bucket.cross_offsets;
+                    for (size_t local = 0; local < bucket.segment->ids.size();
+                         ++local) {
+                        for (size_t pos = offsets[local];
+                             pos < offsets[local + 1];
+                             ++pos) {
+                            const auto id = edges[pos];
+                            const int level = (pos - offsets[local]) / degree;
+                            FAISS_THROW_IF_NOT(
+                                    id == -1 ||
+                                    (id >= 0 && id < segmented->ntotal &&
+                                     range->bucket_by_id[id] ==
+                                             static_cast<int>(target) &&
+                                     segmented->levels_[id] >= level));
+                        }
+                    }
+                }
+            }
+            segmented->range_ = std::move(range);
+        }
         idx = std::move(segmented);
     } else if (
             h == fourcc("IHNf") || h == fourcc("IHNp") || h == fourcc("IHNs") ||

@@ -62,7 +62,34 @@ c++ -std=c++20 -fopenmp -I . example.cpp build/faiss/libfaiss.a \
 ./example
 ```
 
-The index supports incremental labeled additions, `clone_index`, and persistence through `write_index` and `read_index_up`. Serialized segmented indexes use the `IHsF` format and require a build that supports this format. The [implementation report](SEGMENTED_HNSW_REPORT.md) covers layout, construction, and search in more detail.
+The index supports incremental additions, `clone_index`, and persistence through `write_index` and `read_index_up`. Label indexes use the `IHsF` format. Range-enabled indexes use `IHsR`. See the [implementation report](SEGMENTED_HNSW_REPORT.md) for the label graph and search layout.
+
+### Numeric ranges
+
+Configure cut points on an empty index and pass one finite value per vector. Each point joins a numeric bucket and may also have business labels.
+
+```cpp
+faiss::IndexHNSWSegmentedFlat index(2, 16);
+const double cuts[] = {10.0, 20.0, 30.0};
+index.configure_range(cuts, /*cross_degree=*/2);
+const float vectors[] = {0, 0, 1, 0, 3, 1};
+const double values[] = {9.5, 12.0, 20.0};
+index.add_with_range(3, vectors, values, {{7}, {7, 12}, {12}});
+
+faiss::SearchParametersHNSWSegmented filter;
+filter.filter_expression = "[10,20]";
+// For mixed filtering, use "(7 | 21) & [10,20]".
+const float query[] = {1, 0};
+float distances[2];
+faiss::idx_t ids[2];
+index.search(1, query, 2, distances, ids, &filter);
+```
+
+Cut points define half-open buckets. A value exactly at a cut belongs to the bucket on its right. Query bounds are inclusive and checked against the original numeric value. Range buckets use the regular HNSW layout, with up to `cross_degree` additional outgoing neighbors per adjacent bucket and per layer. Setting it to zero keeps only within-bucket links.
+
+Range and label clauses share the segmented search queue, global-ID deduplication, and limited base-layer bridges. A small candidate cover takes the exact scoring path. The cutoff is `max(k, clamp(4 * efSearch, 128, 2048))`. Points added through `add()` or `add_with_labels()` can match label clauses and have no numeric value. Business-label equality considers only labels.
+
+Appending numeric values reuses the configured cuts and updates cross links in affected buckets and directions. Loading an `IHsR` index restores the cuts, original values, bucket graphs and cross links. `reset()` clears the points and keeps the configuration.
 
 ## Benchmarks
 
